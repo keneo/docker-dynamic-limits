@@ -810,3 +810,162 @@ func TestHostEnforcementIncludesSegmentContainers(t *testing.T) {
 		t.Error("host CPU should be marked as enforced")
 	}
 }
+
+// trackForFreeze registers a container with the manager without starting its
+// enforcement loop, so tests can drive freeze/release deterministically.
+func trackForFreeze(m *Manager, ms *testutil.MockStore, md *testutil.MockDocker, dockerID string) string {
+	containerID := dockerID[:12]
+	md.AddContainer(dockerID, "test", true)
+	ms.RegisterContainer(dockerID, "test")
+	m.mu.Lock()
+	m.dockerIDs[containerID] = dockerID
+	m.enforced[containerID] = make(map[model.LimitType]bool)
+	m.mu.Unlock()
+	return containerID
+}
+
+func TestReleaseDoesNotUnpauseFrozenContainer(t *testing.T) {
+	// Raising a CPU/disk limit (or the reconcile path) must not wake a
+	// container that the user froze.
+	for _, lt := range []model.LimitType{model.LimitCPU, model.LimitDisk} {
+		m, ms, md, _, _, _ := newTestManager()
+		dockerID := "abcdef123456789000"
+		containerID := trackForFreeze(m, ms, md, dockerID)
+
+		if err := m.Freeze(containerID); err != nil {
+			t.Fatalf("Freeze: %v", err)
+		}
+		m.mu.Lock()
+		m.enforced[containerID][lt] = true
+		m.mu.Unlock()
+
+		m.release(nil, containerID, dockerID, lt, "", "test: limit increased")
+
+		if paused, _ := md.IsContainerPaused(nil, dockerID); !paused {
+			t.Errorf("%s release unpaused a frozen container", lt)
+		}
+		if m.IsEnforced(containerID, lt) {
+			t.Errorf("%s enforced flag should be cleared after release", lt)
+		}
+	}
+}
+
+func TestScopeReleaseDoesNotUnpauseFrozenContainer(t *testing.T) {
+	m, ms, md, _, _, _ := newTestManager()
+	dockerID := "abcdef123456789000"
+	containerID := trackForFreeze(m, ms, md, dockerID)
+
+	if err := m.Freeze(containerID); err != nil {
+		t.Fatalf("Freeze: %v", err)
+	}
+	m.mu.Lock()
+	m.scopeEnforced[model.ScopeHost] = map[model.LimitType]bool{model.LimitCPU: true}
+	m.mu.Unlock()
+
+	c, _ := ms.GetContainer(containerID)
+	m.scopeRelease(nil, model.ScopeHost, model.LimitCPU, []model.Container{*c})
+
+	if paused, _ := md.IsContainerPaused(nil, dockerID); !paused {
+		t.Error("host scope release unpaused a frozen container")
+	}
+}
+
+func TestUnfreezeKeepsPauseWhileCPUEnforced(t *testing.T) {
+	m, ms, md, _, _, _ := newTestManager()
+	dockerID := "abcdef123456789000"
+	containerID := trackForFreeze(m, ms, md, dockerID)
+
+	md.PauseContainer(nil, dockerID)
+	m.mu.Lock()
+	m.enforced[containerID][model.LimitCPU] = true
+	m.mu.Unlock()
+
+	if err := m.Freeze(containerID); err != nil {
+		t.Fatalf("Freeze: %v", err)
+	}
+	active, err := m.Unfreeze(containerID)
+	if err != nil {
+		t.Fatalf("Unfreeze: %v", err)
+	}
+	if !active {
+		t.Error("Unfreeze should report enforcement_active=true")
+	}
+	if paused, _ := md.IsContainerPaused(nil, dockerID); !paused {
+		t.Error("Unfreeze must not unpause a container with active CPU enforcement")
+	}
+	if m.IsFrozen(containerID) {
+		t.Error("container should no longer be frozen")
+	}
+}
+
+func TestConcurrentFreezeAndReleaseKeepFrozenContainerPaused(t *testing.T) {
+	// Freeze racing with a CPU release: whatever the interleaving, a frozen
+	// container must end up Docker-paused.
+	m, ms, md, _, _, _ := newTestManager()
+	dockerID := "abcdef123456789000"
+	containerID := trackForFreeze(m, ms, md, dockerID)
+
+	for i := 0; i < 200; i++ {
+		md.PauseContainer(nil, dockerID)
+		m.mu.Lock()
+		m.enforced[containerID][model.LimitCPU] = true
+		m.mu.Unlock()
+
+		done := make(chan struct{}, 2)
+		go func() { m.Freeze(containerID); done <- struct{}{} }()
+		go func() { m.release(nil, containerID, dockerID, model.LimitCPU, "", "test"); done <- struct{}{} }()
+		<-done
+		<-done
+
+		if paused, _ := md.IsContainerPaused(nil, dockerID); !paused {
+			t.Fatalf("iteration %d: frozen container left unpaused", i)
+		}
+		if _, err := m.Unfreeze(containerID); err != nil {
+			t.Fatalf("Unfreeze: %v", err)
+		}
+	}
+}
+
+func TestConcurrentFreezeUnfreezeStateMatchesDocker(t *testing.T) {
+	// Two arenas calling freeze-all and unfreeze-all at the same time: the
+	// frozen flag and the Docker pause state must always agree afterwards.
+	m, ms, md, _, _, _ := newTestManager()
+	dockerID := "abcdef123456789000"
+	containerID := trackForFreeze(m, ms, md, dockerID)
+
+	for i := 0; i < 200; i++ {
+		done := make(chan struct{}, 2)
+		go func() { m.Freeze(containerID); done <- struct{}{} }()
+		go func() { m.Unfreeze(containerID); done <- struct{}{} }()
+		<-done
+		<-done
+
+		paused, _ := md.IsContainerPaused(nil, dockerID)
+		if frozen := m.IsFrozen(containerID); frozen != paused {
+			t.Fatalf("iteration %d: frozen=%v but Docker paused=%v", i, frozen, paused)
+		}
+	}
+}
+
+func TestFreezeRepausesFrozenContainerThatWasRestarted(t *testing.T) {
+	// A frozen container restarted with docker stop/start runs while DDL still
+	// has frozen=true. Freezing it again must re-pause it, not be a no-op.
+	m, ms, md, _, _, _ := newTestManager()
+	dockerID := "abcdef123456789000"
+	containerID := trackForFreeze(m, ms, md, dockerID)
+
+	if err := m.Freeze(containerID); err != nil {
+		t.Fatalf("Freeze: %v", err)
+	}
+	md.UnpauseContainer(nil, dockerID) // simulates docker stop + start
+
+	if err := m.Freeze(containerID); err != nil {
+		t.Fatalf("second Freeze: %v", err)
+	}
+	if paused, _ := md.IsContainerPaused(nil, dockerID); !paused {
+		t.Error("Freeze of an already-frozen but running container must re-pause it")
+	}
+	if !m.IsFrozen(containerID) {
+		t.Error("container should still be frozen")
+	}
+}

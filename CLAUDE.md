@@ -92,6 +92,14 @@ User-initiated freeze/unfreeze for pausing container lifetime. "Freeze" is disti
 | Unfreeze during enforcement-pause | Clear frozen flag, resume byte-sec, container stays Docker-paused |
 | Unfreeze with no enforcement active | Docker unpause + clear frozen flag + resume byte-sec |
 
+**Pause reasons are independent:** a container is Docker-paused while it is frozen OR has active pause-type enforcement (CPU/disk limit, host or segment scope CPU/disk). It is unpaused only when no reason remains: `release()` checks `isOtherPauseActive()` (which includes frozen) for both CPU and disk, and `Unfreeze()` uses the same check. Every check-then-pause/unpause sequence (Freeze, Unfreeze, CPU/disk `enforce`/`release`) holds a per-container `pauseLock`, so concurrent freeze/unfreeze/limit changes cannot leave a frozen container running or an enforced one unpaused. `release()` logs its reason (limit no longer exceeded, reconcile, scope release).
+
+**Persistence:** the frozen flag is stored in SQLite and reloaded by `StartContainer`, so a daemon restart keeps frozen containers frozen. Re-registering an already managed container (`POST /register`) keeps its frozen flag, segment and `registered_at` (upsert, not `INSERT OR REPLACE`).
+
+**Re-freeze:** `Freeze()` on a container already marked frozen is not a no-op: if it is running but not Docker-paused (e.g. after `docker stop` + `docker start`), it is paused again. The enforcement loop itself does not re-check frozen containers (fast path, no Docker calls).
+
+**Per-container vs bulk:** `POST /containers/{id}/freeze` is exactly what `/freeze-all` and `/segments/{id}/freeze-all` do for each container (Docker pause + suspend byte-sec + cancel pending Ollama requests).
+
 **Implementation:** `frozen` column in SQLite, `frozen` map in `enforcement.Manager`, `isOtherPauseActive()` returns true when frozen. CLI: `ddl freeze/unfreeze/freeze-all/unfreeze-all`. API: `POST /containers/{id}/freeze`, `POST /containers/{id}/unfreeze`, `POST /freeze-all`, `POST /unfreeze-all`. Events: `container_frozen`, `container_unfrozen`. Ollama: `CancelAllPending()` on freeze cancels pending+active requests but keeps bid.
 
 ## Container Kill on Byte-Second Limits

@@ -295,6 +295,12 @@ Suspended accumulators: `ram-usage-bsec`, `disk-usage-bsec`, `ram-request-bsec`,
 | Unfreeze during enforcement-pause | Clear frozen flag, resume byte-sec, container stays Docker-paused |
 | Unfreeze with no enforcement active | Docker unpause + clear frozen flag + resume byte-sec |
 
+Freeze and enforcement are independent reasons to keep a container paused: raising a CPU or disk limit never wakes a frozen container, and unfreezing never wakes a container that is still over a CPU/disk limit (its own, its segment's or the host's). The frozen state survives daemon restarts and re-registration of the container.
+
+Freezing a container that is already frozen re-pauses it if it is running (for example after `docker stop` + `docker start`).
+
+`POST /containers/{id}/freeze` does for one container exactly what `freeze-all` does for each container, so tools sharing one daemon can freeze only their own containers (or use `POST /segments/{id}/freeze-all`).
+
 API endpoints: `POST /containers/{id}/freeze`, `POST /containers/{id}/unfreeze`, `POST /freeze-all`, `POST /unfreeze-all`.
 
 ## Daemon restart hooks

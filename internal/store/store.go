@@ -168,24 +168,23 @@ func (s *Store) Close() error {
 }
 
 // RegisterContainer adds a container to the store.
+// Re-registering an already managed container only refreshes docker_id and
+// name; its frozen flag, segment and registration time are kept (an INSERT OR
+// REPLACE would reset them, so a re-registered frozen container would wake up
+// after the next daemon restart and drop out of its segment).
 func (s *Store) RegisterContainer(dockerID, name string) (*model.Container, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	c := &model.Container{
-		ID:           dockerID[:12],
-		DockerID:     dockerID,
-		Name:         name,
-		RegisteredAt: time.Now().UTC(),
-	}
+	id := dockerID[:12]
 	_, err := s.db.Exec(
-		`INSERT OR REPLACE INTO containers (id, docker_id, name, registered_at) VALUES (?, ?, ?, ?)`,
-		c.ID, c.DockerID, c.Name, c.RegisteredAt.Format(time.RFC3339),
+		`INSERT INTO containers (id, docker_id, name, registered_at) VALUES (?, ?, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET docker_id = excluded.docker_id, name = excluded.name`,
+		id, dockerID, name, time.Now().UTC().Format(time.RFC3339),
 	)
+	s.mu.Unlock()
 	if err != nil {
 		return nil, fmt.Errorf("insert container: %w", err)
 	}
-	return c, nil
+	return s.GetContainer(id)
 }
 
 // GetContainer retrieves a container by its short ID.

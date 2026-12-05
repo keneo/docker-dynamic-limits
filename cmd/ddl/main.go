@@ -727,7 +727,10 @@ Suspended accumulators:
 
 If the container is already enforcement-paused, only the frozen flag is
 set (the container is already Docker-paused). Enforcement release will
-NOT Docker-unpause a frozen container.
+NOT Docker-unpause a frozen container (e.g. raising its CPU limit keeps
+it paused). The frozen state survives daemon restarts. Freezing an
+already-frozen container that is running again (e.g. after docker
+stop/start) re-pauses it.
 
 Any pending Ollama inference requests for this container are cancelled.
 

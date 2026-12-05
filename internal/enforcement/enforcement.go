@@ -40,31 +40,55 @@ type Manager struct {
 	bus      *events.Bus
 	interval time.Duration
 
-	mu             sync.Mutex
-	workers        map[string]context.CancelFunc // containerID -> cancel func
-	enforced       map[string]map[model.LimitType]bool
-	frozen         map[string]bool // containerID -> frozen state
-	dockerIDs      map[string]string // containerID -> dockerID (for freeze/unfreeze)
+	mu        sync.Mutex
+	workers   map[string]context.CancelFunc // containerID -> cancel func
+	enforced  map[string]map[model.LimitType]bool
+	frozen    map[string]bool   // containerID -> frozen state
+	dockerIDs map[string]string // containerID -> dockerID (for freeze/unfreeze)
+	// pauseLocks serialise every check-then-pause/unpause sequence on one
+	// container (freeze, unfreeze, CPU/disk enforce and release). Without it,
+	// e.g. a release could decide "nothing else holds the pause" just before a
+	// concurrent Freeze pauses the container, and then unpause a frozen one.
+	// Never acquire a pause lock while holding mu.
+	pauseLocks    map[string]*sync.Mutex
 	scopeEnforced map[model.Scope]map[model.LimitType]bool
 	scopeCancel   context.CancelFunc
-	lastSleepEmit  time.Time // dedup sleep events across containers
+	lastSleepEmit time.Time // dedup sleep events across containers
 }
 
 // NewManager creates an enforcement manager.
 func NewManager(st store.DataStore, dc docker.DockerClient, cg cgroup.CgroupReader, px proxy.SpendingProxy, bus *events.Bus) *Manager {
 	return &Manager{
-		store:          st,
-		docker:         dc,
-		cgroup:         cg,
-		proxy:          px,
-		bus:            bus,
-		interval:       time.Second,
-		workers:        make(map[string]context.CancelFunc),
-		enforced:       make(map[string]map[model.LimitType]bool),
-		frozen:         make(map[string]bool),
-		dockerIDs:      make(map[string]string),
+		store:         st,
+		docker:        dc,
+		cgroup:        cg,
+		proxy:         px,
+		bus:           bus,
+		interval:      time.Second,
+		workers:       make(map[string]context.CancelFunc),
+		enforced:      make(map[string]map[model.LimitType]bool),
+		frozen:        make(map[string]bool),
+		dockerIDs:     make(map[string]string),
+		pauseLocks:    make(map[string]*sync.Mutex),
 		scopeEnforced: make(map[model.Scope]map[model.LimitType]bool),
 	}
+}
+
+// pauseLock returns the per-container lock guarding Docker pause state.
+func (m *Manager) pauseLock(containerID string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l, ok := m.pauseLocks[containerID]
+	if !ok {
+		l = &sync.Mutex{}
+		m.pauseLocks[containerID] = l
+	}
+	return l
+}
+
+// isPauseType reports whether a limit type is enforced by Docker pause.
+func isPauseType(lt model.LimitType) bool {
+	return lt == model.LimitCPU || lt == model.LimitDisk
 }
 
 // StartContainer begins enforcement for a container.
@@ -223,12 +247,15 @@ func (m *Manager) checkAndEnforce(ctx context.Context, containerID, dockerID str
 		if exceeded && !wasEnforced {
 			m.enforce(ctx, containerID, dockerID, lt, cgroupPath)
 		} else if !exceeded && wasEnforced {
-			m.release(ctx, containerID, dockerID, lt, cgroupPath)
+			m.release(ctx, containerID, dockerID, lt, cgroupPath, string(lt)+" limit no longer exceeded")
 		} else if !exceeded && !wasEnforced {
 			// Reconcile: after daemon restart, in-memory state is lost but the
 			// container may still be in an enforced state from the previous run.
+			// A user-frozen container never gets here (fast path above), and
+			// release() re-checks every other pause reason under the pause lock.
 			if m.isActuallyEnforced(ctx, dockerID, lt) {
-				m.release(ctx, containerID, dockerID, lt, cgroupPath)
+				m.release(ctx, containerID, dockerID, lt, cgroupPath,
+					"reconcile: Docker-paused with no active "+string(lt)+" enforcement and not frozen")
 			}
 		}
 	}
@@ -367,6 +394,13 @@ func (m *Manager) getByteSecondSource(ctx context.Context, containerID, dockerID
 }
 
 func (m *Manager) enforce(ctx context.Context, containerID, dockerID string, lt model.LimitType, cgroupPath string) {
+	if isPauseType(lt) {
+		// Hold the pause lock until the enforced flag is set, so a concurrent
+		// Unfreeze sees the flag and keeps the container paused.
+		l := m.pauseLock(containerID)
+		l.Lock()
+		defer l.Unlock()
+	}
 	var err error
 	switch lt {
 	case model.LimitCPU:
@@ -449,17 +483,27 @@ func (m *Manager) enforce(ctx context.Context, containerID, dockerID string, lt 
 	}
 }
 
-func (m *Manager) release(ctx context.Context, containerID, dockerID string, lt model.LimitType, cgroupPath string) {
+// release lifts enforcement of one limit type. reason is only used for logs.
+// For pause-based types the container is unpaused only when no other pause
+// reason remains: user freeze, another pause-type limit, or host/segment
+// scope enforcement (see isOtherPauseActive).
+func (m *Manager) release(ctx context.Context, containerID, dockerID string, lt model.LimitType, cgroupPath string, reason string) {
+	if isPauseType(lt) {
+		l := m.pauseLock(containerID)
+		l.Lock()
+		defer l.Unlock()
+	}
 	var err error
 	switch lt {
-	case model.LimitCPU:
+	case model.LimitCPU, model.LimitDisk:
 		paused, _ := m.docker.IsContainerPaused(ctx, dockerID)
 		if paused {
-			// Only unpause if no other limit type is also enforcing pause
-			if !m.isOtherPauseActive(containerID, lt) {
+			if m.isOtherPauseActive(containerID, lt) {
+				log.Printf("[enforcement] released %s for %s but container stays paused (frozen or other enforcement): %s", lt, containerID, reason)
+			} else {
 				err = m.docker.UnpauseContainer(ctx, dockerID)
 				if err == nil {
-					log.Printf("[enforcement] resumed container %s: CPU limit increased", containerID)
+					log.Printf("[enforcement] resumed container %s: %s", containerID, reason)
 				}
 			}
 		}
@@ -469,15 +513,6 @@ func (m *Manager) release(ctx context.Context, containerID, dockerID string, lt 
 		err = m.docker.UpdateMemoryLimit(ctx, dockerID, limit)
 		if err == nil {
 			log.Printf("[enforcement] updated memory limit for %s to %d bytes", containerID, limit)
-		}
-
-	case model.LimitDisk:
-		paused, _ := m.docker.IsContainerPaused(ctx, dockerID)
-		if paused && !m.isOtherPauseActive(containerID, lt) {
-			err = m.docker.UnpauseContainer(ctx, dockerID)
-			if err == nil {
-				log.Printf("[enforcement] resumed container %s: disk limit increased", containerID)
-			}
 		}
 
 	case model.LimitNetwork:
@@ -761,7 +796,7 @@ func (m *Manager) scopeRelease(ctx context.Context, scope model.Scope, lt model.
 			continue
 		}
 		cgroupPath, _ := m.cgroup.FindCgroupPath(c.DockerID)
-		m.release(ctx, c.ID, c.DockerID, lt, cgroupPath)
+		m.release(ctx, c.ID, c.DockerID, lt, cgroupPath, fmt.Sprintf("scope %q %s limit released", scope, lt))
 	}
 
 	if m.bus != nil {
@@ -801,6 +836,10 @@ func (m *Manager) StopAll() {
 // Freeze freezes a container: Docker-pauses it (if not already paused) and
 // suspends all byte-second accumulators. Persists to store.
 func (m *Manager) Freeze(containerID string) error {
+	l := m.pauseLock(containerID)
+	l.Lock()
+	defer l.Unlock()
+
 	m.mu.Lock()
 	dockerID := m.dockerIDs[containerID]
 	alreadyFrozen := m.frozen[containerID]
@@ -809,12 +848,29 @@ func (m *Manager) Freeze(containerID string) error {
 	if dockerID == "" {
 		return fmt.Errorf("container %s not tracked by enforcement", containerID)
 	}
+	ctx := context.Background()
 	if alreadyFrozen {
+		// The flag can outlive the Docker pause, e.g. after `docker stop` +
+		// `docker start` of a frozen container. Freezing again re-pauses a
+		// running container so the call really leaves it frozen.
+		running, err := m.docker.IsContainerRunning(ctx, dockerID)
+		if err != nil || !running {
+			return nil
+		}
+		paused, err := m.docker.IsContainerPaused(ctx, dockerID)
+		if err != nil {
+			return fmt.Errorf("docker inspect: %w", err)
+		}
+		if !paused {
+			if err := m.docker.PauseContainer(ctx, dockerID); err != nil && !strings.Contains(err.Error(), "already paused") {
+				return fmt.Errorf("docker pause: %w", err)
+			}
+			log.Printf("[enforcement] re-paused frozen container %s (was running while marked frozen)", containerID)
+		}
 		return nil
 	}
 
 	// Docker pause (ignore "already paused" errors)
-	ctx := context.Background()
 	if err := m.docker.PauseContainer(ctx, dockerID); err != nil {
 		if !strings.Contains(err.Error(), "already paused") {
 			return fmt.Errorf("docker pause: %w", err)
@@ -840,6 +896,10 @@ func (m *Manager) Freeze(containerID string) error {
 // Docker-unpauses the container unless enforcement is still holding it paused.
 // Returns true if enforcement is still active (container stays Docker-paused).
 func (m *Manager) Unfreeze(containerID string) (enforcementActive bool, err error) {
+	l := m.pauseLock(containerID)
+	l.Lock()
+	defer l.Unlock()
+
 	m.mu.Lock()
 	dockerID := m.dockerIDs[containerID]
 	wasFrozen := m.frozen[containerID]
@@ -858,45 +918,19 @@ func (m *Manager) Unfreeze(containerID string) (enforcementActive bool, err erro
 	}
 	m.mu.Lock()
 	m.frozen[containerID] = false
-
-	// Check if any enforcement-pause is still holding the container
-	anyEnforced := false
-	pauseTypes := []model.LimitType{model.LimitCPU, model.LimitDisk}
-	for _, lt := range pauseTypes {
-		if m.enforced[containerID][lt] {
-			anyEnforced = true
-			break
-		}
-	}
-	// Also check scope enforcement pause (host + container's segment)
-	if !anyEnforced {
-		if hostEnf := m.scopeEnforced[model.ScopeHost]; hostEnf != nil {
-			for _, lt := range pauseTypes {
-				if hostEnf[lt] {
-					anyEnforced = true
-					break
-				}
-			}
-		}
-	}
-	if !anyEnforced {
-		if c, err := m.store.GetContainer(containerID); err == nil && c.SegmentID != "" {
-			segScope := model.SegmentScope(c.SegmentID)
-			if segEnf := m.scopeEnforced[segScope]; segEnf != nil {
-				for _, lt := range pauseTypes {
-					if segEnf[lt] {
-						anyEnforced = true
-						break
-					}
-				}
-			}
-		}
-	}
 	m.mu.Unlock()
+
+	// Any other pause reason (CPU/disk enforcement, host or segment scope
+	// enforcement) keeps the container Docker-paused; only byte-second
+	// accounting resumes.
+	anyEnforced := m.isOtherPauseActive(containerID, "")
 
 	if !anyEnforced {
 		ctx := context.Background()
-		paused, _ := m.docker.IsContainerPaused(ctx, dockerID)
+		paused, err := m.docker.IsContainerPaused(ctx, dockerID)
+		if err != nil {
+			return false, fmt.Errorf("docker inspect: %w", err)
+		}
 		if paused {
 			if err := m.docker.UnpauseContainer(ctx, dockerID); err != nil {
 				return false, fmt.Errorf("docker unpause: %w", err)

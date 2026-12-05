@@ -295,6 +295,40 @@ func TestRegisterContainerReplace(t *testing.T) {
 	}
 }
 
+func TestRegisterContainerAgainKeepsFrozenAndSegment(t *testing.T) {
+	s := newTestStore(t)
+	dockerID := "abcdef123456789000"
+	c, _ := s.RegisterContainer(dockerID, "name1")
+	if _, err := s.CreateSegment("prod", "Prod"); err != nil {
+		t.Fatalf("CreateSegment: %v", err)
+	}
+	seg := "prod"
+	if err := s.SetContainerSegment(c.ID, &seg); err != nil {
+		t.Fatalf("SetContainerSegment: %v", err)
+	}
+	if err := s.SetFrozen(c.ID, true); err != nil {
+		t.Fatalf("SetFrozen: %v", err)
+	}
+	first, _ := s.GetContainer(c.ID)
+
+	again, err := s.RegisterContainer(dockerID, "name2")
+	if err != nil {
+		t.Fatalf("re-register: %v", err)
+	}
+	if again.Name != "name2" {
+		t.Errorf("Name = %q, want name2", again.Name)
+	}
+	if again.SegmentID != "prod" {
+		t.Errorf("SegmentID = %q, want prod (re-register must keep segment)", again.SegmentID)
+	}
+	if !again.RegisteredAt.Equal(first.RegisteredAt) {
+		t.Errorf("RegisteredAt changed on re-register: %v -> %v", first.RegisteredAt, again.RegisteredAt)
+	}
+	if frozen, _ := s.IsFrozen(c.ID); !frozen {
+		t.Error("re-register must keep the frozen flag")
+	}
+}
+
 func TestSetAndGetScopeLimit(t *testing.T) {
 	s := newTestStore(t)
 
