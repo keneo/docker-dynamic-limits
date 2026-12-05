@@ -1,4 +1,7 @@
 bin/
 *.db
-ddl
-ddld
+/ddl
+/ddld
+/ddl-guest
+/e2e.test
+.DS_Store

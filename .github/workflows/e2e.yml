@@ -11,7 +11,7 @@ jobs:
     name: Docker-in-Docker E2E
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Build E2E Docker image
         run: docker build -t ddl-e2e -f e2e/Dockerfile .
@@ -23,9 +23,9 @@ jobs:
     name: Host E2E
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.21"
 
@@ -47,9 +47,9 @@ jobs:
     name: CLI Proxy E2E
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.21"
 
