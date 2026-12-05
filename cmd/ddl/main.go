@@ -169,7 +169,10 @@ The container ID can be a full ID, short ID, or container name.
 Once registered, you can set limits, monitor usage, and enforce budgets.
 
 If the daemon has API keys configured, the response includes a proxy_addr
-field for routing LLM API calls through the spending proxy.
+field for routing LLM API calls through the spending proxy. All containers
+share one proxy (default ddl-daemon:7180); the daemon identifies the caller
+by its source IP, so set HTTP_PROXY=http://ddl-daemon:7180 inside the
+container and make sure it shares a Docker network with ddl-daemon.
 
 Examples:
   ddl register abc123def456

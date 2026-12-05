@@ -52,6 +52,16 @@ API: `GET /config` returns all config (keys masked), `PUT /config` accepts parti
 
 **Keep-limits-consistent**: When `keep_limits_consistent` is enabled, the API validates that per-container and global limits stay consistent. Rule: for each limit type, `sum(all per-container limits) ≤ global limit`. On per-container `increase`: if sum would exceed global → HTTP 400 with `max_increase`. On per-container `set`: if would exceed → auto-cap to max allowed, HTTP 209 with `applied: "partial"`. On global `decrease` or `set` lower: if new global < sum of per-container limits → HTTP 400 with `min_value`. Cannot be enabled when current limits are already inconsistent. All limit PUT responses include enhanced fields: `old_value`, `operation`, `applied`.
 
+## Shared Spending Proxy
+
+All containers use one shared HTTP proxy on port 7180 (`DDL_SHARED_PROXY_PORT`). The proxy identifies the calling container by source IP via `SpendingTracker.SetIPResolver` → `api.Server.ResolveContainerByIP` (the same 5-second IP map used by the `/usage` and `/limits` self-query endpoints). Unknown source IP → HTTP 407. `RegisterContainer` returns the shared address as `proxy_addr` (default `ddl-daemon:7180`, override with `DDL_SHARED_PROXY_ADDR`); every container gets the same value. `ddl daemon start` publishes `7180:7180` but does not forward the two `DDL_SHARED_PROXY_*` variables.
+
+Containers must reach the daemon container directly on a Docker network so their own IP is seen: `ddl-daemon` resolves only on a user-defined network (connect the daemon with a restart hook, e.g. `docker network connect my-net ddl-daemon`); on the default bridge use the daemon's container IP.
+
+Testing: `e2e/cli_proxy_test.sh` exercises the shared proxy end to end. Because identification is by source IP, it builds the ddld image, runs it and a client container on a temporary Docker network, and sends proxy requests from inside the client (`docker exec ... curl`). The mock LLM API runs on the host and ddld reaches it via `host.docker.internal` (`--add-host host.docker.internal:host-gateway`). Requests from the host itself always get 407.
+
+Legacy fallback: if no shared address is set, `RegisterContainer` opens a per-container listener on a random port. `ddld` always sets the shared address, so the fallback only applies when the proxy package is used on its own (e.g. in tests).
+
 ## Proxy Activity
 
 Per-container proxy activity is recorded in an in-memory ring buffer (last 20 entries per container) in `SpendingTracker`. Activity is recorded for:

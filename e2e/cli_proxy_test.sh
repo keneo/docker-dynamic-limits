@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 #
 # E2E test for the LLM spending proxy — pure CLI, no Go code.
-# Exercises: ddld daemon, ddl CLI, curl through the proxy, mock LLM upstream.
+# Exercises: ddld daemon, ddl CLI, curl through the shared proxy, mock LLM upstream.
+#
+# The shared proxy identifies containers by source IP, so the test mirrors a
+# real deployment: ddld runs as a container (built from the repo Dockerfile)
+# on a dedicated Docker network, and a client container on the same network
+# sends requests through the proxy. The mock LLM API runs on the host and
+# ddld reaches it via host.docker.internal (host-gateway). Works on Linux and
+# Docker Desktop for macOS.
 #
 # Requirements: Docker (running), python3, curl, jq, Go toolchain
 #
@@ -33,32 +40,42 @@ if ! docker info &>/dev/null 2>&1; then
     exit 0
 fi
 
-# ── Build binaries ──────────────────────────────────────────────────────────
-echo "${BOLD}Building binaries...${RESET}"
+# ── Build CLI and daemon image ──────────────────────────────────────────────
+echo "${BOLD}Building ddl CLI and ddld image...${RESET}"
 TMPBIN=$(mktemp -d)
-go build -o "$TMPBIN/ddld" "$PROJECT_DIR/cmd/ddld" 2>&1
-go build -o "$TMPBIN/ddl"  "$PROJECT_DIR/cmd/ddl"  2>&1
-echo "  ddld -> $TMPBIN/ddld"
+go build -o "$TMPBIN/ddl" "$PROJECT_DIR/cmd/ddl" 2>&1
 echo "  ddl  -> $TMPBIN/ddl"
+IMAGE="ddld-e2e-proxy:$$"
+if ! docker build -q -t "$IMAGE" "$PROJECT_DIR" >/dev/null; then
+    echo "FATAL: docker build failed"
+    exit 1
+fi
+echo "  ddld -> image $IMAGE"
 
 # ── Free port helper ────────────────────────────────────────────────────────
 free_port() {
     python3 -c 'import socket; s=socket.socket(); s.bind(("",0)); print(s.getsockname()[1]); s.close()'
 }
 
-API_PORT=$(free_port)
 MOCK_PORT=$(free_port)
-TMPDIR=$(mktemp -d)
+NETWORK="ddl-e2e-net-$$"
+DDLD_NAME="ddl-e2e-ddld-$$"
 CONTAINER_NAME="ddl-e2e-proxy-$$"
+SHARED_PROXY="$DDLD_NAME:7180"
 
 # ── Cleanup on exit ─────────────────────────────────────────────────────────
 cleanup() {
     echo ""
     echo "${BOLD}Cleaning up...${RESET}"
-    [ -n "${DDLD_PID:-}" ] && kill "$DDLD_PID" 2>/dev/null; wait "$DDLD_PID" 2>/dev/null || true
+    if [ "${FAIL:-0}" -gt 0 ]; then
+        echo "--- ddld logs ---"
+        docker logs "$DDLD_NAME" 2>&1 | tail -40
+    fi
     [ -n "${MOCK_PID:-}" ] && kill "$MOCK_PID" 2>/dev/null; wait "$MOCK_PID" 2>/dev/null || true
-    docker rm -f "$CONTAINER_NAME" &>/dev/null || true
-    rm -rf "$TMPBIN" "$TMPDIR"
+    docker rm -f -v "$CONTAINER_NAME" "$DDLD_NAME" &>/dev/null || true
+    docker network rm "$NETWORK" &>/dev/null || true
+    docker rmi "$IMAGE" &>/dev/null || true
+    rm -rf "$TMPBIN"
 }
 trap cleanup EXIT
 
@@ -124,12 +141,13 @@ ddl() {
     "$TMPBIN/ddl" --api "http://127.0.0.1:$API_PORT" "$@"
 }
 
-# Helper: curl through the proxy to the mock OpenAI endpoint.
+# Helper: curl through the shared proxy to the mock OpenAI endpoint, from
+# inside the client container (the proxy identifies it by source IP).
 # Sets CURL_STATUS and CURL_BODY.
 proxy_curl() {
     local full
-    full=$(curl -s -w "\n%{http_code}" \
-        -x "http://$PROXY_ADDR" \
+    full=$(docker exec "$CONTAINER_NAME" curl -s -w "\n%{http_code}" \
+        -x "http://$SHARED_PROXY" \
         -H "Content-Type: application/json" \
         -d '{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}' \
         "http://api.openai.com:$MOCK_PORT/v1/chat/completions" 2>&1)
@@ -186,12 +204,20 @@ for i in $(seq 1 30); do
     sleep 0.1
 done
 
-# ── Start ddld ──────────────────────────────────────────────────────────────
-echo "${BOLD}Starting ddld on port $API_PORT...${RESET}"
-DDL_PROXY_RESOLVE="api.openai.com=127.0.0.1,api.anthropic.com=127.0.0.1" \
-    "$TMPBIN/ddld" -addr ":$API_PORT" -db "$TMPDIR/ddl.db" -sock "" \
-    >"$TMPDIR/ddld.stdout" 2>"$TMPDIR/ddld.stderr" &
-DDLD_PID=$!
+# ── Start ddld container ────────────────────────────────────────────────────
+echo "${BOLD}Starting ddld container '$DDLD_NAME'...${RESET}"
+docker network create "$NETWORK" >/dev/null
+# -sock "" serves the full API on TCP, published on a random localhost port.
+docker run -d --name "$DDLD_NAME" --network "$NETWORK" --pid=host \
+    --add-host host.docker.internal:host-gateway \
+    -v /var/run/docker.sock:/var/run/docker.sock \
+    -v /sys/fs/cgroup:/sys/fs/cgroup:ro \
+    -p 127.0.0.1::7123 \
+    -e DDL_PROXY_RESOLVE="api.openai.com=host.docker.internal,api.anthropic.com=host.docker.internal" \
+    -e DDL_SHARED_PROXY_ADDR="$SHARED_PROXY" \
+    "$IMAGE" -db /data/ddl.db -sock "" >/dev/null
+API_PORT=$(docker port "$DDLD_NAME" 7123/tcp | head -1 | sed 's/.*://')
+echo "  API on 127.0.0.1:$API_PORT, shared proxy at $SHARED_PROXY"
 
 echo "  Waiting for health..."
 for i in $(seq 1 50); do
@@ -201,7 +227,7 @@ for i in $(seq 1 50); do
     fi
     if [ "$i" -eq 50 ]; then
         echo "FATAL: ddld did not become healthy"
-        cat "$TMPDIR/ddld.stderr"
+        docker logs "$DDLD_NAME" 2>&1 | tail -40
         exit 1
     fi
     sleep 0.1
@@ -209,35 +235,50 @@ done
 
 # ── Create a Docker container ──────────────────────────────────────────────
 echo ""
-echo "${BOLD}Creating Docker container '$CONTAINER_NAME'...${RESET}"
-DOCKER_ID=$(docker run -d --name "$CONTAINER_NAME" alpine sleep 3600)
+echo "${BOLD}Creating client container '$CONTAINER_NAME'...${RESET}"
+# The ddld image already contains curl.
+DOCKER_ID=$(docker run -d --name "$CONTAINER_NAME" --network "$NETWORK" \
+    --entrypoint sleep "$IMAGE" 3600)
 echo "  Docker ID: $DOCKER_ID"
 
 # ════════════════════════════════════════════════════════════════════════════
 # TESTS
 # ════════════════════════════════════════════════════════════════════════════
 
+# ── 0. Unregistered container is rejected ──────────────────────────────────
+echo ""
+echo "${BOLD}Test: proxy rejects unregistered container${RESET}"
+proxy_curl
+assert_http "unregistered container gets 407" "407" "$CURL_STATUS"
+
 # ── 1. Register container via CLI ───────────────────────────────────────────
 echo ""
 echo "${BOLD}Test: ddl register${RESET}"
-REG_OUT=$(ddl register "$DOCKER_ID" 2>&1)
-assert_contains "register prints container ID" "Registered container:" "$REG_OUT"
-SHORT_ID=$(echo "$REG_OUT" | head -1 | awk '{print $NF}')
+REG_JSON=$(ddl register "$DOCKER_ID" --json 2>&1)
+SHORT_ID=$(echo "$REG_JSON" | jq -r '.id // empty')
+PROXY_ADDR=$(echo "$REG_JSON" | jq -r '.proxy_addr // empty')
+assert_eq "register returns container ID" "${DOCKER_ID:0:12}" "$SHORT_ID"
+assert_eq "register returns shared proxy address" "$SHARED_PROXY" "$PROXY_ADDR"
 echo "  Short ID: $SHORT_ID"
 
-# Extract proxy address from ddld stderr
-sleep 0.3
-PROXY_LINE=$(grep "proxy for $SHORT_ID available at" "$TMPDIR/ddld.stderr" | tail -1)
-PROXY_ADDR_RAW=$(echo "$PROXY_LINE" | sed 's/.*available at //; s/ .*//')
-PROXY_PORT=$(echo "$PROXY_ADDR_RAW" | sed 's/.*://')
-PROXY_ADDR="127.0.0.1:$PROXY_PORT"
-echo "  Proxy: $PROXY_ADDR"
-
-if [ -z "$PROXY_PORT" ]; then
-    echo "FATAL: could not determine proxy address"
-    cat "$TMPDIR/ddld.stderr"
+if [ -z "$SHORT_ID" ]; then
+    echo "FATAL: register failed: $REG_JSON"
     exit 1
 fi
+
+# The source-IP map refreshes every 5s; wait until the proxy recognises the
+# container. Probe with an untracked host (no spending) and stop at non-407.
+echo "  Waiting for proxy to identify container by IP..."
+for i in $(seq 1 30); do
+    PROBE=$(docker exec "$CONTAINER_NAME" curl -s -o /dev/null -w "%{http_code}" \
+        -x "http://$SHARED_PROXY" "http://host.docker.internal:$MOCK_PORT/" 2>/dev/null)
+    [ "$PROBE" != "407" ] && break
+    if [ "$i" -eq 30 ]; then
+        echo "FATAL: proxy never identified container (still 407)"
+        exit 1
+    fi
+    sleep 0.5
+done
 
 # ── 2. List containers via CLI ──────────────────────────────────────────────
 echo ""

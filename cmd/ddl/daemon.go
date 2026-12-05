@@ -94,6 +94,11 @@ Builds the Docker image on first run (or with --build). The daemon
 container mounts the Docker socket, cgroup filesystem, and a
 persistent volume for the SQLite database.
 
+Published ports:
+  --port (default 7123)     Read-only API for containers
+  7180                      Shared spending proxy (containers identified by source IP)
+  7200-7220                 Reserved for scoped listeners
+
 Environment variables:
   DDL_ANTHROPIC_API_KEY     Anthropic API key for spending proxy
   DDL_OPENAI_API_KEY        OpenAI API key for spending proxy

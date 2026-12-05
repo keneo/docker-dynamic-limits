@@ -50,9 +50,9 @@ Dynamic resource limit management for Docker containers. Set, monitor, and enfor
                          │                │ Docker │ │ cgroup │     │
                          │                │ Client │ │ Reader │     │
                          │                └────────┘ └───────┘     │
-                         │  ┌──────────────────┐                    │
-                         │  │ Spending Proxy    │                    │
-                         │  │ (per-container)   │                    │
+┌──────────┐  TCP :7180  │  ┌──────────────────┐                    │
+│containers├─────────────┤  │ Spending Proxy    │                    │
+└──────────┘  (by src IP)│  │ (shared)          │                    │
                          │  └──────────────────┘                    │
                          └──────────────────────────────────────────┘
 ```
@@ -109,6 +109,8 @@ ddl logs -n 50            # show last 50 lines
 
 This starts ddld in a container named `ddl-daemon` with:
 - TCP API on port 7123 (read-only, for containers)
+- Shared spending proxy on port 7180 (for containers, identified by source IP)
+- Ports 7200–7220 reserved for scoped listeners
 - Unix socket at `/run/ddl/ddl.sock` (full API, for host management)
 - SQLite database on a persistent Docker volume
 
@@ -124,6 +126,15 @@ ddld -addr :8080 -db ./ddl.db -sock /tmp/ddl.sock
 # No socket (full API on TCP, useful for development)
 ddld -addr :8080 -db ./ddl.db -sock ""
 ```
+
+The shared spending proxy listens on `:7180` by default. Two environment variables control it when running `ddld` directly:
+
+| Variable | Description | Default |
+|---|---|---|
+| `DDL_SHARED_PROXY_PORT` | Port the shared proxy listens on | `7180` |
+| `DDL_SHARED_PROXY_ADDR` | Address reported to containers as `proxy_addr` | `ddl-daemon:<port>` |
+
+`ddl daemon start` does not forward these variables and always publishes port 7180.
 
 ### Register a container
 
@@ -396,7 +407,7 @@ The daemon exposes two interfaces:
 
 ## Using LLMs with spending limits
 
-The daemon includes a per-container HTTP proxy that tracks and enforces spending budgets on LLM API calls. Containers make plain HTTP requests through the proxy; the proxy upgrades them to HTTPS, injects the real API key, tracks token usage from responses, and blocks requests once the budget is exhausted.
+The daemon includes a shared HTTP proxy (port 7180) that tracks and enforces spending budgets on LLM API calls. All containers use the same proxy; the daemon identifies the calling container by its source IP (the same mechanism as the `/usage` and `/limits` self-query endpoints). Containers make plain HTTP requests through the proxy; the proxy upgrades them to HTTPS, injects the real API key, tracks token usage from responses, and blocks requests once the budget is exhausted.
 
 ### How it works
 
@@ -420,7 +431,7 @@ Container                    ddld Spending Proxy               LLM API
 ```
 
 The proxy:
-1. Receives HTTP requests from the container
+1. Receives HTTP requests from the container and identifies it by source IP
 2. Upgrades the connection to HTTPS for the real API
 3. Strips any auth headers the container sent and injects the daemon-configured API key
 4. Forwards the request and reads the response to extract token usage
@@ -457,24 +468,33 @@ The keys are forwarded into the daemon container automatically.
 
 ### Using from a container
 
-After registering a container, the API returns a `proxy_addr` field. Configure the container to use this as its HTTP proxy:
+After registering a container, the API returns a `proxy_addr` field with the shared proxy address (`ddl-daemon:7180` by default). Every container gets the same address; there is no per-container port.
 
 ```bash
 # Register and get proxy address
-ddl register <container>
-# Response includes: "proxy_addr": "0.0.0.0:12345"
+ddl register <container> --json
+# Response includes: "proxy_addr": "ddl-daemon:7180"
 
 # Set a spending budget
 ddl limits set <container> spending 1.00    # $1.00
 
 # From inside the container, use the proxy (no API key needed):
-export http_proxy=http://<daemon-ip>:<proxy-port>
+export http_proxy=http://ddl-daemon:7180
 curl -X POST http://api.anthropic.com/v1/messages \
   -H "Content-Type: application/json" \
   -d '{"model":"claude-haiku-4-5-20251001","max_tokens":100,"messages":[{"role":"user","content":"Hello"}]}'
 ```
 
 The container sends plain HTTP with no API key. The proxy handles HTTPS and authentication transparently.
+
+**Reaching the proxy.** Because the proxy identifies containers by source IP, the container must connect to the daemon container directly over a Docker network, so the daemon sees the container's own IP:
+
+- The name `ddl-daemon` resolves only on a user-defined Docker network. Connect the daemon to the containers' network, e.g. with a restart hook: `ddl hooks add "docker network connect my-net ddl-daemon"`.
+- On the default bridge network, use the daemon container's IP instead: `docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' ddl-daemon`.
+
+If the proxy cannot match the source IP to a registered container, it replies HTTP 407 (Proxy Authentication Required). The IP map is refreshed every 5 seconds, so a container registered moments ago may briefly get 407.
+
+**Fallback.** If no shared proxy address is configured, `SpendingTracker` falls back to the old behavior: a separate listener on a random port per container, returned as `proxy_addr`. `ddld` always configures the shared proxy, so this applies only when the proxy package is used without it.
 
 ### Demo
 
@@ -539,9 +559,9 @@ Share a single Ollama GPU server across multiple containers with fair access via
 ### How it works
 
 ```
-Container                     Per-container Proxy              Queue Processor          Ollama
+Container                     Shared Proxy (:7180)             Queue Processor          Ollama
     |                              |                                |                     |
-    | curl -x http://proxy:PORT    |                                |                     |
+    | curl -x http://ddl-daemon:7180                                |                     |
     |   http://ollama:11434/api/chat                                |                     |
     |----------------------------->|                                |                     |
     |                              |-- enqueue (bid=150) --------->|                     |
@@ -552,7 +572,7 @@ Container                     Per-container Proxy              Queue Processor  
     |<--- JSON response -----------|                                |                     |
 ```
 
-Containers use the same per-container HTTP proxy as OpenAI/Anthropic. The proxy identifies the provider by `Host` header — when the host matches the configured Ollama URL, requests are routed to the inference queue.
+Containers use the same shared HTTP proxy as OpenAI/Anthropic (port 7180, container identified by source IP). The proxy identifies the provider by `Host` header — when the host matches the configured Ollama URL, requests are routed to the inference queue.
 
 ### Configuration
 
@@ -580,7 +600,7 @@ ddl limits set <container> spending 10.00
 curl -X PUT http://host.docker.internal:7123/ollama/bid -d '{"bid":100}'
 
 # Send an inference request through the proxy
-curl -x http://<proxy-addr> http://gpu-server:11434/api/chat \
+curl -x http://ddl-daemon:7180 http://gpu-server:11434/api/chat \
   -d '{"model":"llama3.2:3b","messages":[{"role":"user","content":"Hello"}]}'
 
 # Check queue status
@@ -655,7 +675,8 @@ Wall-clock time includes model loading, VRAM allocation, prompt eval, and genera
 # Unit tests
 go test ./...
 
-# E2E: CLI + spending proxy
+# E2E: CLI + spending proxy (builds the ddld image and runs it with a client
+# container on a temporary Docker network; works on Linux and macOS)
 bash e2e/cli_proxy_test.sh
 
 # E2E: Docker-in-Docker (full integration)

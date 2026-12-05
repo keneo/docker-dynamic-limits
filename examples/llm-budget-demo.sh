@@ -106,11 +106,30 @@ REG_RESPONSE=$(ddl_api -X POST "http://localhost/register" \
 DDL_ID=$(echo "$REG_RESPONSE" | jq -r '.id')
 RAW_PROXY_ADDR=$(echo "$REG_RESPONSE" | jq -r '.proxy_addr')
 
-# Rewrite proxy address: daemon binds on 0.0.0.0 but demo container reaches via bridge IP
-DAEMON_IP=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' ddl-daemon)
+# proxy_addr is the shared proxy (ddl-daemon:7180). The name only resolves on a
+# user-defined network; the demo container is on the default bridge, so reach
+# the daemon by its bridge IP. The proxy identifies the container by source IP.
+DAEMON_IP=$(docker inspect --format '{{with index .NetworkSettings.Networks "bridge"}}{{.IPAddress}}{{end}}' ddl-daemon)
 PROXY_PORT=${RAW_PROXY_ADDR##*:}
 PROXY_ADDR="${DAEMON_IP}:${PROXY_PORT}"
-echo "DDL ID: $DDL_ID   Proxy: $PROXY_ADDR"
+echo "DDL ID: $DDL_ID   Proxy: $PROXY_ADDR (reported: $RAW_PROXY_ADDR)"
+
+# The daemon refreshes its source-IP map every 5s; until then the proxy
+# answers 407. Probe with an untracked request (no spending) until recognised.
+echo -n "Waiting for proxy to identify the container... "
+for attempt in $(seq 1 20); do
+  PROBE=$(docker exec "$CONTAINER_NAME" curl -s -o /dev/null -w '%{http_code}' \
+    --proxy "http://${PROXY_ADDR}" "http://${DAEMON_IP}:${DDL_PORT}/limits" 2>/dev/null) || PROBE="000"
+  if [[ "$PROBE" != "407" && "$PROBE" != "000" ]]; then
+    echo "ok."
+    break
+  fi
+  if [[ $attempt -eq 20 ]]; then
+    echo "FAILED (HTTP $PROBE)"
+    exit 1
+  fi
+  sleep 0.5
+done
 echo ""
 
 # --- Step 4: Set spending budget ---
