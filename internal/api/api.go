@@ -1199,7 +1199,8 @@ func (s *Server) applyConfig(st *proxy.SpendingTracker, req map[string]interface
 		} else {
 			q.SetOllamaURL(str)
 		}
-		delete(req, name+"_url")
+		// The key stays in req (a no-op in the loop below) so that
+		// persistConfig saves it.
 	}
 
 	for key, val := range req {

@@ -2080,3 +2080,45 @@ func TestLMStudioConfigLazyInitAndEndpoints(t *testing.T) {
 		t.Error("lmstudio should be disabled in the proxy")
 	}
 }
+
+func TestInferenceURLPersisted(t *testing.T) {
+	ms := testutil.NewMockStore()
+	md := testutil.NewMockDocker()
+	me := testutil.NewMockEnforcement()
+	bus := events.NewBus()
+	configPath := t.TempDir() + "/config.json"
+	srv := NewServer(ms, md, me, proxy.NewSpendingTracker(nil), bus, nil, configPath)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	body, _ := json.Marshal(map[string]interface{}{
+		"lmstudio_url":    "http://host.docker.internal:1234",
+		"lmstudio_models": []string{"shell4b"},
+		"ollama_url":      "http://host.docker.internal:11434",
+	})
+	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/config", bytes.NewReader(body))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("PUT /config: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+
+	px2 := proxy.NewSpendingTracker(nil)
+	srv2 := NewServer(ms, md, me, px2, bus, nil, configPath)
+	srv2.LoadPersistedConfig()
+	if srv2.lmstudio == nil || srv2.lmstudio.GetConfig().OllamaURL != "http://host.docker.internal:1234" {
+		t.Fatal("lmstudio_url not restored from persisted config")
+	}
+	if fmt.Sprint(srv2.lmstudio.AllowedModels()) != "[shell4b]" {
+		t.Errorf("lmstudio models = %v", srv2.lmstudio.AllowedModels())
+	}
+	if srv2.ollama == nil || srv2.ollama.GetConfig().OllamaURL != "http://host.docker.internal:11434" {
+		t.Error("ollama_url not restored from persisted config")
+	}
+	if !px2.GetEnabledHosts()["lmstudio"] {
+		t.Error("lmstudio should be enabled after restore")
+	}
+}
