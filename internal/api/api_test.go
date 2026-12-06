@@ -644,6 +644,9 @@ func TestWebSocketFilterByType(t *testing.T) {
 	}
 	defer conn.Close()
 
+	// Allow server handler goroutine to subscribe before publishing
+	time.Sleep(50 * time.Millisecond)
+
 	// Publish usage_update (should be filtered out) then limit_change
 	bus.PublishData(events.UsageUpdate, "c1", events.UsageUpdateData{})
 	bus.PublishData(events.LimitChange, "c1", events.LimitChangeData{LimitType: "cpu"})
