@@ -147,12 +147,21 @@ func main() {
 		log.Printf("warning: failed to start enforcement for existing containers: %v", err)
 	}
 
-	// Local inference queues (bid-priority, billed wall-clock × bid)
-	oq := startInferenceQueue(ollama.ProviderOllama, "OLLAMA", px, st, bus)
+	// Local inference queues (bid-priority, billed wall-clock × bid). Both
+	// share one standing bid per container and one default bid.
+	bids := ollama.NewBidBook(st, sharedDefaultBid())
+	if containers, err := st.ListContainers(); err == nil {
+		ids := make([]string, len(containers))
+		for i, c := range containers {
+			ids[i] = c.ID
+		}
+		bids.Restore(ids)
+	}
+	oq := startInferenceQueue(ollama.ProviderOllama, "OLLAMA", px, st, bus, bids)
 	if oq != nil {
 		defer oq.Stop()
 	}
-	lq := startInferenceQueue(ollama.ProviderLMStudio, "LMSTUDIO", px, st, bus)
+	lq := startInferenceQueue(ollama.ProviderLMStudio, "LMSTUDIO", px, st, bus, bids)
 	if lq != nil {
 		defer lq.Stop()
 	}
@@ -163,6 +172,7 @@ func main() {
 	// Create API server with config persistence
 	configPath := filepath.Join(filepath.Dir(*dbPath), "config.json")
 	srv := api.NewServer(st, dc, em, px, bus, oq, configPath)
+	srv.SetBidBook(bids)
 	if lq != nil {
 		srv.SetLMStudioQueue(lq)
 	}
@@ -249,11 +259,27 @@ func main() {
 	log.Println("ddld stopped")
 }
 
+// sharedDefaultBid reads the default bid shared by Ollama and LM Studio:
+// DDL_INFERENCE_DEFAULT_BID, or else the highest of the legacy
+// DDL_OLLAMA_DEFAULT_BID and DDL_LMSTUDIO_DEFAULT_BID.
+func sharedDefaultBid() int64 {
+	if v := os.Getenv("DDL_INFERENCE_DEFAULT_BID"); v != "" {
+		return int64(parseIntOr(v, 0))
+	}
+	var bid int64
+	for _, k := range []string{"DDL_OLLAMA_DEFAULT_BID", "DDL_LMSTUDIO_DEFAULT_BID"} {
+		if v := int64(parseIntOr(os.Getenv(k), 0)); v > bid {
+			bid = v
+		}
+	}
+	return bid
+}
+
 // startInferenceQueue creates a provider's queue from DDL_<PREFIX>_URL,
-// _MODELS, _MAX_QUEUE, _TIMEOUT, _DEFAULT_BID and DDL_ENABLE_<PREFIX>, wires it
+// _MODELS, _MAX_QUEUE, _TIMEOUT and DDL_ENABLE_<PREFIX> on the shared bid book, wires it
 // into the proxy and restores persisted bids. Returns nil when the URL is unset
 // or the provider is disabled.
-func startInferenceQueue(provider ollama.Provider, prefix string, px *proxy.SpendingTracker, st *store.Store, bus *events.Bus) *ollama.Queue {
+func startInferenceQueue(provider ollama.Provider, prefix string, px *proxy.SpendingTracker, st *store.Store, bus *events.Bus, bids *ollama.BidBook) *ollama.Queue {
 	serverURL := os.Getenv("DDL_" + prefix + "_URL")
 	if serverURL == "" || !envBoolOr("DDL_ENABLE_"+prefix, true) {
 		return nil
@@ -264,7 +290,7 @@ func startInferenceQueue(provider ollama.Provider, prefix string, px *proxy.Spen
 		AllowedModels:  parseCSV(os.Getenv("DDL_" + prefix + "_MODELS")),
 		MaxQueueSize:   parseIntOr(os.Getenv("DDL_"+prefix+"_MAX_QUEUE"), 50),
 		RequestTimeout: parseDurationOr(os.Getenv("DDL_"+prefix+"_TIMEOUT"), 120*time.Second),
-		DefaultBid:     int64(parseIntOr(os.Getenv("DDL_"+prefix+"_DEFAULT_BID"), 0)),
+		Bids:           bids,
 	}
 	q := ollama.NewQueue(cfg, px, st, bus)
 	q.SetActivityRecorder(func(containerID string, act proxy.ProxyActivity) {
@@ -277,15 +303,6 @@ func startInferenceQueue(provider ollama.Provider, prefix string, px *proxy.Spen
 	}
 	px.EnableHost(provider.Name, true)
 	log.Printf("%s proxy configured: %s (models: %v)", provider.Label, serverURL, cfg.AllowedModels)
-
-	// Restore persisted bids for existing containers
-	if containers, err := st.ListContainers(); err == nil {
-		ids := make([]string, len(containers))
-		for i, c := range containers {
-			ids[i] = c.ID
-		}
-		q.RestoreBids(ids)
-	}
 	return q
 }
 

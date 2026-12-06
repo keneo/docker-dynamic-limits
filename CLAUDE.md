@@ -40,13 +40,14 @@ The daemon supports runtime configuration via `ddl config get` / `ddl config set
 | `ollama-models` | list | yes | Comma-separated in CLI |
 | `ollama-queue-size` | int | yes | |
 | `ollama-timeout` | duration | yes | e.g. `2m`, `120s` |
-| `ollama-default-bid` | int | yes | milli-cents/wall-sec |
+| `ollama-default-bid` | int | yes | Alias of `inference-default-bid` |
 | `lmstudio-enabled` | bool | yes | Enable/disable LM Studio proxy |
 | `lmstudio-url` | string | yes | LM Studio server URL (lazy init: no restart needed) |
 | `lmstudio-models` | list | yes | Comma-separated in CLI |
 | `lmstudio-queue-size` | int | yes | |
 | `lmstudio-timeout` | duration | yes | |
-| `lmstudio-default-bid` | int | yes | milli-cents/wall-sec |
+| `lmstudio-default-bid` | int | yes | Alias of `inference-default-bid` |
+| `inference-default-bid` | int | yes | Default bid shared by Ollama and LM Studio, milli-cents/wall-sec |
 | `error-webhooks` | list | yes | Comma-separated webhook URLs |
 | `keep-limits-consistent` | bool | yes | Validate per-container vs global limits |
 
@@ -76,7 +77,9 @@ Both local providers use the same bid queue in `internal/ollama` (`ollama.Queue`
 - **Billing**: `wall_seconds × bid` for both. Token usage (Anthropic, OpenAI or Ollama response format, `parseTokenUsage`) is informational: in dequeue events (`input_tokens`, `output_tokens`) and activity.
 - **Routing**: `SpendingTracker.inferenceFor(host)` checks LM Studio first, then Ollama, via `Queue.Matches` (hostname equal; ports must match when both the URL and the request have one), so both can share `host.docker.internal` on different ports. `isDisabledProvider` judges a matched inference host only by its own `enabledHosts[name]` flag.
 - **Queues are separate**: no shared GPU queue yet, so one Ollama and one LM Studio request can run concurrently.
-- **Wiring**: `cmd/ddld/main.go` `startInferenceQueue(provider, "OLLAMA"|"LMSTUDIO", ...)` reads `DDL_<PREFIX>_URL/_MODELS/_MAX_QUEUE/_TIMEOUT/_DEFAULT_BID` and `DDL_ENABLE_<PREFIX>`. In the API, `inferenceProviders` drives config keys (`<name>_url`, `_models`, `_queue_size`, `_timeout`, `_default_bid`, `_enabled`), lazy init on first `<name>_url` (`initInference`), routes `/{name}/queue|models|bid` (TCP: bid and `DELETE /{name}/queue` by source IP) and `/containers/{id}/{name}/bid|queue`. Freeze and container removal cancel/remove entries in both queues.
+- **Shared bid**: both queues sit on one `ollama.BidBook` (one standing bid per container + one default bid). `Queue.SetBid` → `BidBook.Set` re-sorts pending entries in every attached queue, persists usage `inference-bid` (mirrored to legacy `ollama-bid`/`lmstudio-bid`) and emits each attached queue's bid-change event. `ddld` creates the book (`DDL_INFERENCE_DEFAULT_BID`, else max of the legacy env vars), restores it, and passes it to the queues and `api.Server.SetBidBook`; lazily created queues use `Server.bids`. API: `/inference/bid` (TCP by IP), `/containers/{id}/inference/bid`; `/ollama/bid` and `/lmstudio/bid` are the same value. Config: `inference_default_bid`, with `ollama_default_bid`/`lmstudio_default_bid` as aliases.
+- **queue_timeout / disconnect**: `queue_timeout` only limits the wait for a turn (`entry.started`, set by `popNext` under `Queue.mu`); a started request runs until done or the request timeout. A client disconnect drops a pending entry (never sent, not billed) or aborts the active upstream call via its context (not billed).
+- **Wiring**: `cmd/ddld/main.go` `startInferenceQueue(provider, "OLLAMA"|"LMSTUDIO", ...)` reads `DDL_<PREFIX>_URL/_MODELS/_MAX_QUEUE/_TIMEOUT` and `DDL_ENABLE_<PREFIX>`. In the API, `inferenceProviders` drives config keys (`<name>_url`, `_models`, `_queue_size`, `_timeout`, `_default_bid` (alias of the shared default), `_enabled`), lazy init on first `<name>_url` (`initInference`), routes `/{name}/queue|models|bid` (TCP: bid and `DELETE /{name}/queue` by source IP) and `/containers/{id}/{name}/bid|queue`. Freeze and container removal cancel/remove entries in both queues.
 
 ## Proxy Activity
 

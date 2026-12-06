@@ -30,6 +30,8 @@ type Server struct {
 	proxy       proxy.SpendingProxy
 	bus         *events.Bus
 	ollama      *ollama.Queue
+	// bids is the standing-bid book shared by the Ollama and LM Studio queues.
+	bids *ollama.BidBook
 	lmstudio    *ollama.Queue // LM Studio inference queue (nil when not configured)
 	mux         *http.ServeMux
 	configPath  string
@@ -72,6 +74,11 @@ func NewServer(st store.DataStore, dc docker.DockerClient, em enforcement.Enforc
 	}
 	if len(configPath) > 0 {
 		s.configPath = configPath[0]
+	}
+	if oq != nil {
+		s.bids = oq.Bids()
+	} else {
+		s.bids = ollama.NewBidBook(st, 0)
 	}
 	s.registerRoutes()
 	s.refreshIPs()
@@ -164,6 +171,7 @@ func (s *Server) ReadOnlyHandler() http.Handler {
 		mux.HandleFunc("/"+name+"/models", s.inferenceModelsHandler(name))
 		mux.HandleFunc("/"+name+"/bid", s.inferenceBidByIPHandler(name))
 	}
+	mux.HandleFunc("/"+sharedBidName+"/bid", s.inferenceBidByIPHandler(sharedBidName))
 	mux.HandleFunc("/docs", s.handleDocs)
 	return mux
 }
@@ -449,7 +457,7 @@ func (s *Server) handleContainer(w http.ResponseWriter, r *http.Request) {
 		s.handleUsage(w, r, containerID)
 	case sub == "clone":
 		s.handleClone(w, r, containerID)
-	case sub == "ollama/bid", sub == "lmstudio/bid":
+	case sub == "ollama/bid", sub == "lmstudio/bid", sub == "inference/bid":
 		s.handleInferenceBidForContainer(w, r, strings.TrimSuffix(sub, "/bid"), containerID)
 	case sub == "ollama/queue", sub == "lmstudio/queue":
 		s.handleInferenceCancelForContainer(w, r, strings.TrimSuffix(sub, "/queue"), containerID)
@@ -948,6 +956,10 @@ func (s *Server) buildStatus(c model.Container) model.ContainerStatus {
 // inferenceProviders lists the local inference providers served by bid queues.
 var inferenceProviders = []string{"ollama", "lmstudio"}
 
+// sharedBidName is the provider-neutral name of the bid endpoints
+// (/inference/bid, /containers/{id}/inference/bid).
+const sharedBidName = "inference"
+
 // inferenceQueue returns the queue for a provider, or nil when not configured.
 func (s *Server) inferenceQueue(name string) *ollama.Queue {
 	switch name {
@@ -962,6 +974,14 @@ func (s *Server) inferenceQueue(name string) *ollama.Queue {
 // SetLMStudioQueue attaches the LM Studio queue created at daemon startup.
 func (s *Server) SetLMStudioQueue(q *ollama.Queue) {
 	s.lmstudio = q
+}
+
+// SetBidBook sets the bid book shared by the inference queues (the one the
+// startup queues were created with); lazily created queues use it too.
+func (s *Server) SetBidBook(b *ollama.BidBook) {
+	if b != nil {
+		s.bids = b
+	}
 }
 
 // cancelInferencePending cancels a frozen container's pending and active
@@ -1021,11 +1041,13 @@ func (s *Server) inferenceModelsHandler(name string) http.HandlerFunc {
 	}
 }
 
-func (s *Server) serveBid(w http.ResponseWriter, r *http.Request, q *ollama.Queue, containerID string) {
+// serveBid serves GET/PUT of a container's standing bid. The bid is shared
+// by Ollama and LM Studio, whichever endpoint is used.
+func (s *Server) serveBid(w http.ResponseWriter, r *http.Request, containerID string) {
 	switch r.Method {
 	case http.MethodGet:
 		writeJSON(w, map[string]interface{}{
-			"bid": q.GetBid(containerID),
+			"bid": s.bids.Get(containerID),
 		})
 	case http.MethodPut:
 		var req struct {
@@ -1035,7 +1057,7 @@ func (s *Server) serveBid(w http.ResponseWriter, r *http.Request, q *ollama.Queu
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
-		q.SetBid(containerID, req.Bid)
+		s.bids.Set(containerID, req.Bid)
 		writeJSON(w, map[string]interface{}{
 			"bid": req.Bid,
 		})
@@ -1044,13 +1066,14 @@ func (s *Server) serveBid(w http.ResponseWriter, r *http.Request, q *ollama.Queu
 	}
 }
 
+// handleInferenceBidForContainer serves /containers/{id}/{name}/bid, where
+// name is "ollama", "lmstudio" (404 unless configured) or "inference".
 func (s *Server) handleInferenceBidForContainer(w http.ResponseWriter, r *http.Request, name, containerID string) {
-	q := s.inferenceQueue(name)
-	if q == nil {
+	if name != sharedBidName && s.inferenceQueue(name) == nil {
 		notConfigured(w, name)
 		return
 	}
-	s.serveBid(w, r, q, containerID)
+	s.serveBid(w, r, containerID)
 }
 
 func (s *Server) handleInferenceCancelForContainer(w http.ResponseWriter, r *http.Request, name, containerID string) {
@@ -1072,8 +1095,7 @@ func (s *Server) handleInferenceCancelForContainer(w http.ResponseWriter, r *htt
 // container, identified by source IP.
 func (s *Server) inferenceBidByIPHandler(name string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		q := s.inferenceQueue(name)
-		if q == nil {
+		if name != sharedBidName && s.inferenceQueue(name) == nil {
 			notConfigured(w, name)
 			return
 		}
@@ -1082,7 +1104,7 @@ func (s *Server) inferenceBidByIPHandler(name string) http.HandlerFunc {
 			writeError(w, http.StatusForbidden, fmt.Errorf("unknown container"))
 			return
 		}
-		s.serveBid(w, r, q, containerID)
+		s.serveBid(w, r, containerID)
 	}
 }
 
@@ -1173,6 +1195,7 @@ func (s *Server) buildConfigResponse() map[string]interface{} {
 			result[name+"_default_bid"] = cfg.DefaultBid
 		}
 	}
+	result["inference_default_bid"] = s.bids.Default()
 
 	s.webhookMu.RLock()
 	result["error_webhooks"] = s.errorWebhooks
@@ -1235,8 +1258,16 @@ func (s *Server) applyConfig(st *proxy.SpendingTracker, req map[string]interface
 				return fmt.Errorf("openai_key: expected string")
 			}
 			st.SetAPIKey("api.openai.com", keyVal)
-		case "ollama_models", "ollama_queue_size", "ollama_timeout", "ollama_default_bid",
-			"lmstudio_models", "lmstudio_queue_size", "lmstudio_timeout", "lmstudio_default_bid":
+		case "inference_default_bid", "ollama_default_bid", "lmstudio_default_bid":
+			// One default bid shared by Ollama and LM Studio; the
+			// per-provider keys are aliases.
+			n, ok := val.(float64)
+			if !ok {
+				return fmt.Errorf("%s: expected number", key)
+			}
+			s.bids.SetDefault(int64(n))
+		case "ollama_models", "ollama_queue_size", "ollama_timeout",
+			"lmstudio_models", "lmstudio_queue_size", "lmstudio_timeout":
 			name, setting, _ := strings.Cut(key, "_")
 			if err := s.applyInferenceSetting(name, setting, val); err != nil {
 				return fmt.Errorf("%s: %w", key, err)
@@ -1398,7 +1429,7 @@ func (s *Server) validateCurrentLimitsConsistent() error {
 }
 
 // applyInferenceSetting applies one runtime setting ("models", "queue_size",
-// "timeout", "default_bid") to a provider's queue.
+// "timeout") to a provider's queue.
 func (s *Server) applyInferenceSetting(name, setting string, val interface{}) error {
 	q := s.inferenceQueue(name)
 	if q == nil {
@@ -1435,12 +1466,6 @@ func (s *Server) applyInferenceSetting(name, setting string, val interface{}) er
 			return err
 		}
 		q.SetRequestTimeout(d)
-	case "default_bid":
-		n, ok := val.(float64)
-		if !ok {
-			return fmt.Errorf("expected number")
-		}
-		q.SetDefaultBid(int64(n))
 	default:
 		return fmt.Errorf("unknown setting")
 	}
@@ -1459,6 +1484,7 @@ func (s *Server) initInference(name, serverURL string, st *proxy.SpendingTracker
 		OllamaURL:      serverURL,
 		MaxQueueSize:   50,
 		RequestTimeout: 120 * time.Second,
+		Bids:           s.bids,
 	}
 	q := ollama.NewQueue(cfg, s.proxy, s.store, s.bus)
 	q.SetActivityRecorder(func(containerID string, act proxy.ProxyActivity) {
@@ -1651,7 +1677,7 @@ func (s *Server) handleSegmentRoutes(w http.ResponseWriter, r *http.Request) {
 				s.handleFreeze(w, r, containerID)
 			case "unfreeze":
 				s.handleUnfreeze(w, r, containerID)
-			case "ollama/bid", "lmstudio/bid":
+			case "ollama/bid", "lmstudio/bid", "inference/bid":
 				s.handleInferenceBidForContainer(w, r, strings.TrimSuffix(action, "/bid"), containerID)
 			case "ollama/queue", "lmstudio/queue":
 				s.handleInferenceCancelForContainer(w, r, strings.TrimSuffix(action, "/queue"), containerID)
@@ -2534,10 +2560,10 @@ func (s *Server) handleDocs(w http.ResponseWriter, r *http.Request) {
 					{Method: "GET", Path: "/ollama/queue", Description: "Get current Ollama queue status"},
 					{Method: "DELETE", Path: "/ollama/queue", Description: "Cancel own pending request (container identified by source IP)"},
 					{Method: "GET", Path: "/ollama/models", Description: "Get list of allowed Ollama models"},
-					{Method: "GET", Path: "/ollama/bid", Description: "Get current bid for a container (container identified by source IP)"},
-					{Method: "PUT", Path: "/ollama/bid", Description: "Set bid for a container (container identified by source IP)"},
-					{Method: "GET", Path: "/containers/{id}/ollama/bid", Description: "Get Ollama bid for a specific container"},
-					{Method: "PUT", Path: "/containers/{id}/ollama/bid", Description: "Set Ollama bid for a specific container"},
+					{Method: "GET", Path: "/ollama/bid", Description: "Get own shared inference bid (container identified by source IP)"},
+					{Method: "PUT", Path: "/ollama/bid", Description: "Set own shared inference bid (container identified by source IP)"},
+					{Method: "GET", Path: "/containers/{id}/ollama/bid", Description: "Get a container's shared inference bid"},
+					{Method: "PUT", Path: "/containers/{id}/ollama/bid", Description: "Set a container's shared inference bid"},
 					{Method: "DELETE", Path: "/containers/{id}/ollama/queue", Description: "Cancel pending Ollama request for a container"},
 				},
 			},
@@ -2548,11 +2574,21 @@ func (s *Server) handleDocs(w http.ResponseWriter, r *http.Request) {
 					{Method: "GET", Path: "/lmstudio/queue", Description: "Get current LM Studio queue status"},
 					{Method: "DELETE", Path: "/lmstudio/queue", Description: "Cancel own pending request (container identified by source IP)"},
 					{Method: "GET", Path: "/lmstudio/models", Description: "Get list of allowed LM Studio models"},
-					{Method: "GET", Path: "/lmstudio/bid", Description: "Get own bid (container identified by source IP)"},
-					{Method: "PUT", Path: "/lmstudio/bid", Description: "Set own bid (container identified by source IP)"},
-					{Method: "GET", Path: "/containers/{id}/lmstudio/bid", Description: "Get LM Studio bid for a specific container"},
-					{Method: "PUT", Path: "/containers/{id}/lmstudio/bid", Description: "Set LM Studio bid for a specific container"},
+					{Method: "GET", Path: "/lmstudio/bid", Description: "Get own shared inference bid (container identified by source IP)"},
+					{Method: "PUT", Path: "/lmstudio/bid", Description: "Set own shared inference bid (container identified by source IP)"},
+					{Method: "GET", Path: "/containers/{id}/lmstudio/bid", Description: "Get a container's shared inference bid"},
+					{Method: "PUT", Path: "/containers/{id}/lmstudio/bid", Description: "Set a container's shared inference bid"},
 					{Method: "DELETE", Path: "/containers/{id}/lmstudio/queue", Description: "Cancel pending LM Studio request for a container"},
+				},
+			},
+			{
+				Title:       "Inference bid",
+				Description: "One standing bid per container shared by the Ollama and LM Studio queues (milli-cents per wall-second); /ollama/bid and /lmstudio/bid read and write the same value",
+				Endpoints: []endpoint{
+					{Method: "GET", Path: "/inference/bid", Description: "Get own bid (container identified by source IP)"},
+					{Method: "PUT", Path: "/inference/bid", Description: "Set own bid (container identified by source IP)"},
+					{Method: "GET", Path: "/containers/{id}/inference/bid", Description: "Get a container's bid"},
+					{Method: "PUT", Path: "/containers/{id}/inference/bid", Description: "Set a container's bid"},
 				},
 			},
 			{

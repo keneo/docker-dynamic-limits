@@ -84,7 +84,8 @@ Environment variables:
   DDL_OLLAMA_MODELS         Comma-separated allowed models (e.g. llama3.2:3b,qwen3:8b)
   DDL_OLLAMA_MAX_QUEUE      Max queue size (default 50)
   DDL_OLLAMA_TIMEOUT        Request timeout (default 120s)
-  DDL_OLLAMA_DEFAULT_BID    Default bid in milli-cents per wall-second (default 0)
+  DDL_INFERENCE_DEFAULT_BID Default bid shared by Ollama and LM Studio, milli-cents per wall-second (default 0)
+  DDL_OLLAMA_DEFAULT_BID    Legacy default bid (used if DDL_INFERENCE_DEFAULT_BID unset; highest wins)
   DDL_ENABLE_OPENAI         Enable/disable OpenAI proxy (true/false)
   DDL_ENABLE_ANTHROPIC      Enable/disable Anthropic proxy (true/false)
   DDL_ENABLE_OLLAMA         Enable/disable Ollama proxy (true/false)
@@ -92,7 +93,7 @@ Environment variables:
   DDL_LMSTUDIO_MODELS       Comma-separated allowed LM Studio models
   DDL_LMSTUDIO_MAX_QUEUE    Max LM Studio queue size (default 50)
   DDL_LMSTUDIO_TIMEOUT      LM Studio request timeout (default 120s)
-  DDL_LMSTUDIO_DEFAULT_BID  Default LM Studio bid in milli-cents per wall-second (default 0)
+  DDL_LMSTUDIO_DEFAULT_BID  Legacy default bid (see DDL_INFERENCE_DEFAULT_BID)
   DDL_ENABLE_LMSTUDIO       Enable/disable LM Studio proxy (true/false)`,
 		PersistentPreRun: func(cmd *cobra.Command, args []string) {
 			// Determine socket path: explicit flag/env > auto-detect > docker exec fallback > TCP

@@ -2125,3 +2125,66 @@ func TestInferenceURLPersisted(t *testing.T) {
 		t.Error("lmstudio should be enabled after restore")
 	}
 }
+
+func TestSharedInferenceBidAPI(t *testing.T) {
+	ms := testutil.NewMockStore()
+	px := proxy.NewSpendingTracker(nil)
+	srv := NewServer(ms, testutil.NewMockDocker(), testutil.NewMockEnforcement(), px, events.NewBus(), nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	do := func(method, path string, body interface{}) (int, map[string]interface{}) {
+		t.Helper()
+		var rd io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rd = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, rd)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		var out map[string]interface{}
+		json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	c, _ := ms.RegisterContainer("abcdef123456789000", "creature")
+	base := "/containers/" + c.ID
+
+	// The shared endpoint works before any provider is configured.
+	if code, out := do(http.MethodPut, base+"/inference/bid", map[string]int{"bid": 5}); code != http.StatusOK || out["bid"] != float64(5) {
+		t.Fatalf("PUT inference bid: %d %v", code, out)
+	}
+
+	if code, _ := do(http.MethodPut, "/config", map[string]interface{}{
+		"ollama_url":   "http://host.docker.internal:11434",
+		"lmstudio_url": "http://host.docker.internal:1234",
+	}); code != http.StatusOK {
+		t.Fatalf("PUT /config: %d", code)
+	}
+
+	if _, out := do(http.MethodGet, base+"/ollama/bid", nil); out["bid"] != float64(5) {
+		t.Errorf("ollama bid = %v, want 5 (shared)", out["bid"])
+	}
+	do(http.MethodPut, base+"/lmstudio/bid", map[string]int{"bid": 40})
+	for _, name := range []string{"ollama", "lmstudio", "inference"} {
+		if _, out := do(http.MethodGet, base+"/"+name+"/bid", nil); out["bid"] != float64(40) {
+			t.Errorf("%s bid = %v, want 40", name, out["bid"])
+		}
+	}
+
+	// One default bid; the per-provider keys are aliases.
+	_, cfg := do(http.MethodPut, "/config", map[string]interface{}{"lmstudio_default_bid": 3})
+	for _, k := range []string{"inference_default_bid", "ollama_default_bid", "lmstudio_default_bid"} {
+		if cfg[k] != float64(3) {
+			t.Errorf("%s = %v, want 3", k, cfg[k])
+		}
+	}
+	_, cfg = do(http.MethodPut, "/config", map[string]interface{}{"inference_default_bid": 0})
+	if cfg["ollama_default_bid"] != float64(0) || cfg["lmstudio_default_bid"] != float64(0) {
+		t.Errorf("default bids after reset: %v / %v", cfg["ollama_default_bid"], cfg["lmstudio_default_bid"])
+	}
+}

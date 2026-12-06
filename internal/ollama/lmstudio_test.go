@@ -2,14 +2,18 @@ package ollama
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/keneo/docker-dynamic-limits/internal/events"
+	"github.com/keneo/docker-dynamic-limits/internal/model"
 	"github.com/keneo/docker-dynamic-limits/internal/testutil"
 )
 
@@ -156,34 +160,149 @@ func TestLMStudioModelAndBudget(t *testing.T) {
 	}
 }
 
-func TestLMStudioBidPersistence(t *testing.T) {
-	q, _, ms, bus := newTestLMStudioQueue("http://127.0.0.1:1234")
-	defer q.Stop()
+func TestSharedBidAcrossProviders(t *testing.T) {
+	ms := testutil.NewMockStore()
+	mp := testutil.NewMockProxy()
+	bus := events.NewBus()
+	book := NewBidBook(ms, 0)
+	oq := NewQueue(Config{OllamaURL: "http://127.0.0.1:11434", Bids: book}, mp, ms, bus)
+	defer oq.Stop()
+	lq := NewQueue(Config{Provider: ProviderLMStudio, OllamaURL: "http://127.0.0.1:1234", Bids: book}, mp, ms, bus)
+	defer lq.Stop()
 	sub := bus.Subscribe(events.Filter{})
 	defer bus.Unsubscribe(sub)
 
-	q.SetBid("c1", 42)
-	if v, _ := ms.GetUsage("c1", "lmstudio-bid"); v != 42 {
-		t.Errorf("lmstudio-bid usage = %d, want 42", v)
+	lq.SetBid("c1", 42)
+	if oq.GetBid("c1") != 42 || lq.GetBid("c1") != 42 {
+		t.Errorf("bids: ollama %d, lmstudio %d; want 42 for both", oq.GetBid("c1"), lq.GetBid("c1"))
 	}
-	if v, _ := ms.GetUsage("c1", "ollama-bid"); v != 0 {
-		t.Errorf("ollama-bid must not be touched, got %d", v)
-	}
-	select {
-	case e := <-sub.C:
-		if e.Type != events.LMStudioBidChange {
-			t.Errorf("event type = %s, want lmstudio_bid_change", e.Type)
+	for _, k := range []model.LimitType{BidUsageKey, "ollama-bid", "lmstudio-bid"} {
+		if v, _ := ms.GetUsage("c1", k); v != 42 {
+			t.Errorf("persisted %s = %d, want 42", k, v)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("no bid change event")
+	}
+	got := map[events.EventType]bool{}
+	for i := 0; i < 2; i++ {
+		select {
+		case e := <-sub.C:
+			got[e.Type] = true
+		case <-time.After(time.Second):
+		}
+	}
+	if !got[events.OllamaBidChange] || !got[events.LMStudioBidChange] {
+		t.Errorf("bid change events = %v, want both providers", got)
 	}
 
-	q2, _, _, _ := newTestLMStudioQueue("http://127.0.0.1:1234")
-	defer q2.Stop()
-	q2.store = ms
-	q2.RestoreBids([]string{"c1"})
-	if q2.GetBid("c1") != 42 {
-		t.Errorf("restored bid = %d, want 42", q2.GetBid("c1"))
+	oq.SetDefaultBid(7)
+	if lq.GetConfig().DefaultBid != 7 || book.Effective("c2") != 7 || book.Effective("c1") != 42 {
+		t.Errorf("default bid not shared: lmstudio %d, effective c2 %d", lq.GetConfig().DefaultBid, book.Effective("c2"))
+	}
+
+	// Restore from the store into a fresh book.
+	book2 := NewBidBook(ms, 0)
+	book2.Restore([]string{"c1"})
+	if book2.Get("c1") != 42 {
+		t.Errorf("restored bid = %d, want 42", book2.Get("c1"))
+	}
+
+	oq.RemoveContainer("c1")
+	if lq.GetBid("c1") != 0 {
+		t.Error("removing a container must drop its shared bid")
+	}
+}
+
+func TestBidRestoreFromLegacyKeys(t *testing.T) {
+	ms := testutil.NewMockStore()
+	ms.SetUsage("c1", "ollama-bid", 10)
+	ms.SetUsage("c1", "lmstudio-bid", 40)
+	book := NewBidBook(ms, 0)
+	book.Restore([]string{"c1", "c2"})
+	if book.Get("c1") != 40 {
+		t.Errorf("bid = %d, want 40 (highest legacy bid)", book.Get("c1"))
+	}
+	if book.Get("c2") != 0 {
+		t.Errorf("c2 bid = %d, want 0", book.Get("c2"))
+	}
+}
+
+func TestQueueTimeoutDoesNotAbortStartedRequest(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		io.WriteString(w, `{"usage":{"input_tokens":1,"output_tokens":1}}`)
+	}))
+	defer srv.Close()
+	q, mp, _, _ := newTestLMStudioQueue(srv.URL)
+	defer q.Stop()
+	q.SetBid("c1", 1000)
+
+	w := lmRequest(q, "c1", "/v1/messages", map[string]interface{}{"model": "shell4b", "queue_timeout": 0.1}, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (queue_timeout applies only before the request starts); body %s", w.Code, w.Body.String())
+	}
+	if mp.GetSpending("c1") <= 0 {
+		t.Error("completed request should be billed")
+	}
+}
+
+func TestClientDisconnect(t *testing.T) {
+	var mu sync.Mutex
+	var upstream []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var body map[string]interface{}
+		json.Unmarshal(b, &body)
+		mu.Lock()
+		upstream = append(upstream, fmt.Sprint(body["max_tokens"]))
+		mu.Unlock()
+		select {
+		case <-time.After(400 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		io.WriteString(w, `{}`)
+	}))
+	defer srv.Close()
+	q, mp, _, _ := newTestLMStudioQueue(srv.URL)
+	defer q.Stop()
+	q.SetBid("active", 1000)
+	q.SetBid("pending", 1000)
+
+	send := func(containerID string, tag int, after time.Duration) chan int {
+		done := make(chan int, 1)
+		go func() {
+			data, _ := json.Marshal(map[string]interface{}{"model": "shell4b", "max_tokens": tag})
+			ctx, cancel := context.WithTimeout(context.Background(), after)
+			defer cancel()
+			req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(data)).WithContext(ctx)
+			w := httptest.NewRecorder()
+			q.HandleRequest(containerID, w, req)
+			done <- w.Code
+		}()
+		return done
+	}
+
+	// "active" starts at once and disconnects after 100 ms; "pending" waits
+	// behind it and disconnects after 50 ms, before its turn.
+	a := send("active", 1, 100*time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+	p := send("pending", 2, 50*time.Millisecond)
+	<-a
+	<-p
+	time.Sleep(200 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(upstream) != 1 || upstream[0] != "1" {
+		t.Errorf("upstream requests = %v, want only the active one", upstream)
+	}
+	if s := mp.GetSpending("active"); s != 0 {
+		t.Errorf("aborted active request billed %d, want 0", s)
+	}
+	if s := mp.GetSpending("pending"); s != 0 {
+		t.Errorf("dropped pending request billed %d, want 0", s)
+	}
+	if st := q.QueueStatus(); st.Active != nil || st.Size != 0 {
+		t.Errorf("queue not empty after disconnects: %+v", st)
 	}
 }
 

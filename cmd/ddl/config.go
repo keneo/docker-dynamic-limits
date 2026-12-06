@@ -38,6 +38,7 @@ var configKeys = map[string]configKeyInfo{
 	"lmstudio-queue-size":     {jsonKey: "lmstudio_queue_size", keyType: "int"},
 	"lmstudio-timeout":        {jsonKey: "lmstudio_timeout", keyType: "duration"},
 	"lmstudio-default-bid":    {jsonKey: "lmstudio_default_bid", keyType: "int"},
+	"inference-default-bid":   {jsonKey: "inference_default_bid", keyType: "int"},
 	"error-webhooks":          {jsonKey: "error_webhooks", keyType: "stringlist"},
 	"keep-limits-consistent":  {jsonKey: "keep_limits_consistent", keyType: "bool"},
 }
@@ -60,6 +61,7 @@ var configDisplayOrder = []string{
 	"lmstudio-queue-size",
 	"lmstudio-timeout",
 	"lmstudio-default-bid",
+	"inference-default-bid",
 	"error-webhooks",
 	"keep-limits-consistent",
 }
@@ -132,18 +134,21 @@ Keys:
   ollama-models        list     Comma-separated model allowlist
   ollama-queue-size    int      Max queue size
   ollama-timeout       duration Request timeout (e.g. 2m, 120s)
-  ollama-default-bid   int      Default bid in milli-cents/wall-sec
+  ollama-default-bid   int      Alias of inference-default-bid
   lmstudio-enabled     bool     Enable/disable LM Studio proxy
   lmstudio-url         string   LM Studio server URL (e.g. http://host.docker.internal:1234)
   lmstudio-models      list     Comma-separated model allowlist
   lmstudio-queue-size  int      Max queue size
   lmstudio-timeout     duration Request timeout (e.g. 5m)
-  lmstudio-default-bid int      Default bid in milli-cents/wall-sec
+  lmstudio-default-bid int      Alias of inference-default-bid
+  inference-default-bid int     Default bid (milli-cents/wall-sec) shared by Ollama and LM Studio
   error-webhooks       list     Comma-separated webhook URLs for upstream API errors
   keep-limits-consistent bool   Validate per-container vs global limits consistency
 
 Note: ollama-url and lmstudio-url changes take effect for the next queued
-request. Setting a URL for the first time creates that provider's queue.`,
+request. Setting a URL for the first time creates that provider's queue.
+Ollama and LM Studio share one bid per container and one default bid, so the
+three *-default-bid keys set the same value.`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			key, valueStr := args[0], args[1]

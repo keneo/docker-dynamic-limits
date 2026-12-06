@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/keneo/docker-dynamic-limits/internal/events"
-	"github.com/keneo/docker-dynamic-limits/internal/model"
 	"github.com/keneo/docker-dynamic-limits/internal/proxy"
 	"github.com/keneo/docker-dynamic-limits/internal/store"
 )
@@ -72,7 +71,10 @@ type Config struct {
 	AllowedModels  []string      // e.g. ["llama3.2:3b", "qwen3:8b"]
 	MaxQueueSize   int           // default 50
 	RequestTimeout time.Duration // timeout for Ollama HTTP call, default 120s
-	DefaultBid     int64         // default bid in milli-cents per wall-second, default 0
+	DefaultBid     int64         // default bid in milli-cents per wall-second (used only when Bids is nil)
+	// Bids is the bid book shared with other inference queues; nil creates
+	// a private one with DefaultBid.
+	Bids *BidBook
 }
 
 // result is sent back to the waiting HTTP handler.
@@ -95,6 +97,7 @@ type entry struct {
 	timeout     time.Duration // 0 = unlimited
 	resultCh    chan *result  // buffered(1)
 	cancelled   int32         // atomic flag
+	started     bool          // popped by the processor (guarded by Queue.mu); queue_timeout no longer applies
 	ctx         context.Context
 	cancel      context.CancelFunc
 }
@@ -131,10 +134,11 @@ type Queue struct {
 	bus    *events.Bus
 	client *http.Client
 
+	bids *BidBook // standing bids, shared with the other inference queue
+
 	mu      sync.Mutex
-	bids    map[string]int64 // containerID → standing bid (milli-cents per wall-second)
-	entries []*entry         // sorted: highest bid first, FIFO for equal bids
-	active  *entry           // currently being processed by Ollama
+	entries []*entry // sorted: highest bid first, FIFO for equal bids
+	active  *entry   // currently being processed by Ollama
 
 	sleepMu     sync.Mutex
 	sleepEvents []sleepEvent
@@ -156,6 +160,9 @@ func NewQueue(cfg Config, px proxy.SpendingProxy, st store.DataStore, bus *event
 	if cfg.Provider.Name == "" {
 		cfg.Provider = ProviderOllama
 	}
+	if cfg.Bids == nil {
+		cfg.Bids = NewBidBook(st, cfg.DefaultBid)
+	}
 
 	q := &Queue{
 		cfg:    cfg,
@@ -163,10 +170,11 @@ func NewQueue(cfg Config, px proxy.SpendingProxy, st store.DataStore, bus *event
 		store:  st,
 		bus:    bus,
 		client: &http.Client{Timeout: cfg.RequestTimeout},
-		bids:   make(map[string]int64),
+		bids:   cfg.Bids,
 		wake:   make(chan struct{}, 1),
 		done:   make(chan struct{}),
 	}
+	cfg.Bids.attach(q)
 	go q.processLoop()
 	go q.sleepDetectorLoop()
 	return q
@@ -299,10 +307,7 @@ func (q *Queue) HandleRequest(containerID string, w http.ResponseWriter, r *http
 
 	// Get current bid
 	q.mu.Lock()
-	bid := q.bids[containerID]
-	if bid == 0 {
-		bid = q.cfg.DefaultBid
-	}
+	bid := q.bids.Effective(containerID)
 
 	// Check queue size
 	if len(q.entries) >= q.cfg.MaxQueueSize {
@@ -359,82 +364,86 @@ func (q *Queue) HandleRequest(containerID string, w http.ResponseWriter, r *http
 		timeoutCh = timer.C
 	}
 
-	select {
-	case res := <-e.resultCh:
-		if res.err != nil {
-			http.Error(w, fmt.Sprintf(`{"error":"%s"}`, res.err.Error()), http.StatusBadGateway)
-			return
-		}
-		for k, vv := range res.header {
-			for _, v := range vv {
-				w.Header().Add(k, v)
+	for {
+		select {
+		case res := <-e.resultCh:
+			if res.err != nil {
+				http.Error(w, fmt.Sprintf(`{"error":"%s"}`, res.err.Error()), http.StatusBadGateway)
+				return
 			}
-		}
-		w.WriteHeader(res.statusCode)
-		w.Write(res.body)
+			for k, vv := range res.header {
+				for _, v := range vv {
+					w.Header().Add(k, v)
+				}
+			}
+			w.WriteHeader(res.statusCode)
+			w.Write(res.body)
+			return
 
-	case <-timeoutCh:
-		atomic.StoreInt32(&e.cancelled, 1)
-		e.cancel()
-		q.removeEntry(e)
-		if q.bus != nil {
-			q.bus.PublishData(q.cfg.Provider.CancelEvent, containerID, events.OllamaCancelData{Reason: "timeout"})
-		}
-		http.Error(w, `{"error":"queue timeout"}`, http.StatusRequestTimeout)
+		case <-timeoutCh:
+			// queue_timeout limits the wait for a turn only: once the
+			// processor has started the request it runs to completion.
+			q.mu.Lock()
+			started := e.started
+			if !started {
+				atomic.StoreInt32(&e.cancelled, 1)
+			}
+			q.mu.Unlock()
+			if started {
+				timeoutCh = nil
+				continue
+			}
+			e.cancel()
+			q.removeEntry(e)
+			if q.bus != nil {
+				q.bus.PublishData(q.cfg.Provider.CancelEvent, containerID, events.OllamaCancelData{Reason: "timeout"})
+			}
+			http.Error(w, `{"error":"queue timeout"}`, http.StatusRequestTimeout)
+			return
 
-	case <-r.Context().Done():
-		atomic.StoreInt32(&e.cancelled, 1)
-		e.cancel()
-		q.removeEntry(e)
-		if q.bus != nil {
-			q.bus.PublishData(q.cfg.Provider.CancelEvent, containerID, events.OllamaCancelData{Reason: "cancelled"})
+		case <-r.Context().Done():
+			// Client went away: a pending request is dropped (never sent, not
+			// billed); an active one is aborted via its context and not billed.
+			atomic.StoreInt32(&e.cancelled, 1)
+			e.cancel()
+			q.removeEntry(e)
+			if q.bus != nil {
+				q.bus.PublishData(q.cfg.Provider.CancelEvent, containerID, events.OllamaCancelData{Reason: "cancelled"})
+			}
+			return
 		}
 	}
 }
 
-// SetBid sets the standing bid for a container and re-sorts pending entries.
-// The bid is persisted to the store so it survives daemon restarts.
+// SetBid sets the container's standing bid. The bid is shared by all inference
+// queues on the same BidBook (Ollama and LM Studio) and persisted.
 func (q *Queue) SetBid(containerID string, bid int64) {
+	q.bids.Set(containerID, bid)
+}
+
+// applyBid updates the bid of a container's pending entries and re-sorts.
+func (q *Queue) applyBid(containerID string, bid int64) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.bids[containerID] = bid
-	// Update bid on any pending entry for this container
 	for _, e := range q.entries {
 		if e.containerID == containerID && atomic.LoadInt32(&e.cancelled) == 0 {
 			e.bid = bid
 		}
 	}
 	q.sortEntries()
-	// Persist to store
-	if q.store != nil {
-		q.store.SetUsage(containerID, model.LimitType(q.cfg.Provider.Name+"-bid"), bid)
-	}
-	if q.bus != nil {
-		q.bus.PublishData(q.cfg.Provider.BidChangeEvent, containerID, events.OllamaBidChangeData{Bid: bid})
-	}
 }
 
 // GetBid returns the current standing bid for a container.
 func (q *Queue) GetBid(containerID string) int64 {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.bids[containerID]
+	return q.bids.Get(containerID)
 }
+
+// Bids returns the queue's bid book.
+func (q *Queue) Bids() *BidBook { return q.bids }
 
 // RestoreBids loads persisted bids from the store for the given containers.
 func (q *Queue) RestoreBids(containerIDs []string) {
-	if q.store == nil {
-		return
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	for _, id := range containerIDs {
-		bid, err := q.store.GetUsage(id, model.LimitType(q.cfg.Provider.Name+"-bid"))
-		if err == nil && bid > 0 {
-			q.bids[id] = bid
-			log.Printf("[%s] restored bid for %s: %d milli-cents/wall-sec", q.cfg.Provider.Name, id, bid)
-		}
-	}
+	q.bids.Restore(containerIDs)
 }
 
 // CancelEntry cancels a pending entry for a container.
@@ -486,9 +495,9 @@ func (q *Queue) CancelAllPending(containerID string) {
 
 // RemoveContainer cancels pending entries, removes bid, discards active if being processed.
 func (q *Queue) RemoveContainer(containerID string) {
+	q.bids.Remove(containerID)
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	delete(q.bids, containerID)
 
 	// Cancel pending entries
 	remaining := q.entries[:0]
@@ -555,6 +564,7 @@ func (q *Queue) GetConfig() Config {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	cfg := q.cfg
+	cfg.DefaultBid = q.bids.Default()
 	cfg.AllowedModels = make([]string, len(q.cfg.AllowedModels))
 	copy(cfg.AllowedModels, q.cfg.AllowedModels)
 	return cfg
@@ -583,11 +593,10 @@ func (q *Queue) SetRequestTimeout(d time.Duration) {
 	q.client.Timeout = d
 }
 
-// SetDefaultBid updates the default bid at runtime.
+// SetDefaultBid updates the default bid at runtime (shared by all queues on
+// the same BidBook).
 func (q *Queue) SetDefaultBid(bid int64) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.cfg.DefaultBid = bid
+	q.bids.SetDefault(bid)
 }
 
 // SetActivityRecorder sets a callback that is called after each Ollama request.
@@ -674,6 +683,7 @@ func (q *Queue) popNext() *entry {
 		e := q.entries[0]
 		q.entries = q.entries[1:]
 		if atomic.LoadInt32(&e.cancelled) == 0 {
+			e.started = true
 			return e
 		}
 	}
