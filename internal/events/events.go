@@ -10,22 +10,26 @@ import (
 type EventType string
 
 const (
-	UsageUpdate        EventType = "usage_update"
-	LimitChange        EventType = "limit_change"
-	EnforcementChange  EventType = "enforcement_change"
-	ContainerRegister  EventType = "container_register"
-	ContainerRemove    EventType = "container_remove"
-	OllamaEnqueue      EventType = "ollama_enqueue"
-	OllamaDequeue      EventType = "ollama_dequeue"
-	OllamaCancel       EventType = "ollama_cancel"
-	OllamaBidChange    EventType = "ollama_bid_change"
-	SystemSleep              EventType = "system_sleep"
-	GlobalEnforcementChange  EventType = "global_enforcement_change" // kept for backward compat
-	ScopeEnforcementChange   EventType = "scope_enforcement_change"
-	ContainerFrozen          EventType = "container_frozen"
-	ContainerUnfrozen        EventType = "container_unfrozen"
-	ProxyUpstreamError       EventType = "proxy_upstream_error"
-	ContainerKilled          EventType = "container_killed"
+	UsageUpdate             EventType = "usage_update"
+	LimitChange             EventType = "limit_change"
+	EnforcementChange       EventType = "enforcement_change"
+	ContainerRegister       EventType = "container_register"
+	ContainerRemove         EventType = "container_remove"
+	OllamaEnqueue           EventType = "ollama_enqueue"
+	OllamaDequeue           EventType = "ollama_dequeue"
+	OllamaCancel            EventType = "ollama_cancel"
+	OllamaBidChange         EventType = "ollama_bid_change"
+	LMStudioEnqueue         EventType = "lmstudio_enqueue"
+	LMStudioDequeue         EventType = "lmstudio_dequeue"
+	LMStudioCancel          EventType = "lmstudio_cancel"
+	LMStudioBidChange       EventType = "lmstudio_bid_change"
+	SystemSleep             EventType = "system_sleep"
+	GlobalEnforcementChange EventType = "global_enforcement_change" // kept for backward compat
+	ScopeEnforcementChange  EventType = "scope_enforcement_change"
+	ContainerFrozen         EventType = "container_frozen"
+	ContainerUnfrozen       EventType = "container_unfrozen"
+	ProxyUpstreamError      EventType = "proxy_upstream_error"
+	ContainerKilled         EventType = "container_killed"
 )
 
 // Event is the top-level envelope sent to subscribers.
@@ -66,25 +70,29 @@ type ContainerRegisterData struct {
 // ContainerRemoveData is the payload for container_remove events.
 type ContainerRemoveData struct{}
 
-// OllamaEnqueueData is the payload for ollama_enqueue events.
+// OllamaEnqueueData is the payload for ollama_enqueue and lmstudio_enqueue events.
 type OllamaEnqueueData struct {
 	Model string `json:"model"`
 	Bid   int64  `json:"bid"`
 }
 
-// OllamaDequeueData is the payload for ollama_dequeue events.
+// OllamaDequeueData is the payload for ollama_dequeue and lmstudio_dequeue
+// events. Token counts are informational (billing is wall-clock × bid) and
+// omitted when the response carries none.
 type OllamaDequeueData struct {
-	Model       string  `json:"model"`
-	WallSeconds float64 `json:"wall_seconds"`
-	Cost        int64   `json:"cost"`
+	Model        string  `json:"model"`
+	WallSeconds  float64 `json:"wall_seconds"`
+	Cost         int64   `json:"cost"`
+	InputTokens  int64   `json:"input_tokens,omitempty"`
+	OutputTokens int64   `json:"output_tokens,omitempty"`
 }
 
-// OllamaCancelData is the payload for ollama_cancel events.
+// OllamaCancelData is the payload for ollama_cancel and lmstudio_cancel events.
 type OllamaCancelData struct {
 	Reason string `json:"reason"` // "timeout", "cancelled", "removed"
 }
 
-// OllamaBidChangeData is the payload for ollama_bid_change events.
+// OllamaBidChangeData is the payload for ollama_bid_change and lmstudio_bid_change events.
 type OllamaBidChangeData struct {
 	Bid int64 `json:"bid"`
 }

@@ -30,6 +30,7 @@ type Server struct {
 	proxy       proxy.SpendingProxy
 	bus         *events.Bus
 	ollama      *ollama.Queue
+	lmstudio    *ollama.Queue // LM Studio inference queue (nil when not configured)
 	mux         *http.ServeMux
 	configPath  string
 
@@ -117,9 +118,11 @@ func (s *Server) registerRoutes() {
 	// In-container query endpoints (container identifies itself by source IP or token)
 	s.mux.HandleFunc("/usage", s.handleSelfUsage)
 	s.mux.HandleFunc("/limits", s.handleSelfLimits)
-	// Ollama queue endpoints (full API)
-	s.mux.HandleFunc("/ollama/queue", s.handleOllamaQueue)
-	s.mux.HandleFunc("/ollama/models", s.handleOllamaModels)
+	// Local inference queue endpoints (full API)
+	for _, name := range inferenceProviders {
+		s.mux.HandleFunc("/"+name+"/queue", s.inferenceQueueHandler(name))
+		s.mux.HandleFunc("/"+name+"/models", s.inferenceModelsHandler(name))
+	}
 	// Provider management
 	s.mux.HandleFunc("/providers", s.handleProviders)
 	// Runtime config management
@@ -155,10 +158,12 @@ func (s *Server) ReadOnlyHandler() http.Handler {
 	mux.HandleFunc("/events", s.handleEvents)
 	mux.HandleFunc("/usage", s.handleSelfUsageByIP)
 	mux.HandleFunc("/limits", s.handleSelfLimitsByIP)
-	// Ollama container-facing endpoints (identified by source IP)
-	mux.HandleFunc("/ollama/queue", s.handleOllamaQueue)
-	mux.HandleFunc("/ollama/models", s.handleOllamaModels)
-	mux.HandleFunc("/ollama/bid", s.handleOllamaBidByIP)
+	// Local inference container-facing endpoints (identified by source IP)
+	for _, name := range inferenceProviders {
+		mux.HandleFunc("/"+name+"/queue", s.inferenceQueueHandler(name))
+		mux.HandleFunc("/"+name+"/models", s.inferenceModelsHandler(name))
+		mux.HandleFunc("/"+name+"/bid", s.inferenceBidByIPHandler(name))
+	}
 	mux.HandleFunc("/docs", s.handleDocs)
 	return mux
 }
@@ -414,7 +419,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		"name":             c.Name,
 		"registered_at":    c.RegisteredAt,
 		"proxy_addr":       proxyAddr,
-		"ollama_available": s.ollama != nil,
+		"ollama_available":   s.ollama != nil,
+		"lmstudio_available": s.lmstudio != nil,
 	})
 }
 
@@ -443,10 +449,10 @@ func (s *Server) handleContainer(w http.ResponseWriter, r *http.Request) {
 		s.handleUsage(w, r, containerID)
 	case sub == "clone":
 		s.handleClone(w, r, containerID)
-	case sub == "ollama/bid":
-		s.handleOllamaBidForContainer(w, r, containerID)
-	case sub == "ollama/queue":
-		s.handleOllamaCancelForContainer(w, r, containerID)
+	case sub == "ollama/bid", sub == "lmstudio/bid":
+		s.handleInferenceBidForContainer(w, r, strings.TrimSuffix(sub, "/bid"), containerID)
+	case sub == "ollama/queue", sub == "lmstudio/queue":
+		s.handleInferenceCancelForContainer(w, r, strings.TrimSuffix(sub, "/queue"), containerID)
 	case sub == "activity":
 		s.handleActivity(w, r, containerID)
 	case sub == "freeze":
@@ -466,8 +472,10 @@ func (s *Server) handleContainerInfo(w http.ResponseWriter, r *http.Request, con
 
 	if r.Method == http.MethodDelete {
 		s.enforcement.StopContainer(containerID, "removed via API")
-		if s.ollama != nil {
-			s.ollama.RemoveContainer(containerID)
+		for _, name := range inferenceProviders {
+			if q := s.inferenceQueue(name); q != nil {
+				q.RemoveContainer(containerID)
+			}
 		}
 		if err := s.store.RemoveContainer(containerID); err != nil {
 			writeError(w, http.StatusInternalServerError, err)
@@ -935,43 +943,89 @@ func (s *Server) buildStatus(c model.Container) model.ContainerStatus {
 	}
 }
 
-// --- Ollama queue endpoints ---
+// --- Local inference queue endpoints (Ollama, LM Studio) ---
 
-func (s *Server) handleOllamaQueue(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
+// inferenceProviders lists the local inference providers served by bid queues.
+var inferenceProviders = []string{"ollama", "lmstudio"}
+
+// inferenceQueue returns the queue for a provider, or nil when not configured.
+func (s *Server) inferenceQueue(name string) *ollama.Queue {
+	switch name {
+	case "ollama":
+		return s.ollama
+	case "lmstudio":
+		return s.lmstudio
 	}
-	if s.ollama == nil {
-		writeError(w, http.StatusNotFound, fmt.Errorf("ollama not configured"))
-		return
-	}
-	writeJSON(w, s.ollama.QueueStatus())
+	return nil
 }
 
-func (s *Server) handleOllamaModels(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if s.ollama == nil {
-		writeError(w, http.StatusNotFound, fmt.Errorf("ollama not configured"))
-		return
-	}
-	writeJSON(w, map[string]interface{}{
-		"models": s.ollama.AllowedModels(),
-	})
+// SetLMStudioQueue attaches the LM Studio queue created at daemon startup.
+func (s *Server) SetLMStudioQueue(q *ollama.Queue) {
+	s.lmstudio = q
 }
 
-func (s *Server) handleOllamaBidForContainer(w http.ResponseWriter, r *http.Request, containerID string) {
-	if s.ollama == nil {
-		writeError(w, http.StatusNotFound, fmt.Errorf("ollama not configured"))
-		return
+// cancelInferencePending cancels a frozen container's pending and active
+// requests in every inference queue (bids are kept).
+func (s *Server) cancelInferencePending(containerID string) {
+	for _, name := range inferenceProviders {
+		if q := s.inferenceQueue(name); q != nil {
+			q.CancelAllPending(containerID)
+		}
 	}
+}
+
+func notConfigured(w http.ResponseWriter, name string) {
+	writeError(w, http.StatusNotFound, fmt.Errorf("%s not configured", name))
+}
+
+// inferenceQueueHandler serves GET /{provider}/queue (queue status) and
+// DELETE /{provider}/queue (cancel the caller's pending request; the caller
+// is identified by source IP).
+func (s *Server) inferenceQueueHandler(name string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		q := s.inferenceQueue(name)
+		if q == nil {
+			notConfigured(w, name)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, q.QueueStatus())
+		case http.MethodDelete:
+			containerID := s.resolveContainerByIP(extractIP(r.RemoteAddr))
+			if containerID == "" {
+				writeError(w, http.StatusForbidden, fmt.Errorf("unknown container"))
+				return
+			}
+			writeJSON(w, map[string]interface{}{"cancelled": q.CancelEntry(containerID)})
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	}
+}
+
+func (s *Server) inferenceModelsHandler(name string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		q := s.inferenceQueue(name)
+		if q == nil {
+			notConfigured(w, name)
+			return
+		}
+		writeJSON(w, map[string]interface{}{
+			"models": q.AllowedModels(),
+		})
+	}
+}
+
+func (s *Server) serveBid(w http.ResponseWriter, r *http.Request, q *ollama.Queue, containerID string) {
 	switch r.Method {
 	case http.MethodGet:
 		writeJSON(w, map[string]interface{}{
-			"bid": s.ollama.GetBid(containerID),
+			"bid": q.GetBid(containerID),
 		})
 	case http.MethodPut:
 		var req struct {
@@ -981,7 +1035,7 @@ func (s *Server) handleOllamaBidForContainer(w http.ResponseWriter, r *http.Requ
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
-		s.ollama.SetBid(containerID, req.Bid)
+		q.SetBid(containerID, req.Bid)
 		writeJSON(w, map[string]interface{}{
 			"bid": req.Bid,
 		})
@@ -990,53 +1044,45 @@ func (s *Server) handleOllamaBidForContainer(w http.ResponseWriter, r *http.Requ
 	}
 }
 
-func (s *Server) handleOllamaCancelForContainer(w http.ResponseWriter, r *http.Request, containerID string) {
-	if s.ollama == nil {
-		writeError(w, http.StatusNotFound, fmt.Errorf("ollama not configured"))
+func (s *Server) handleInferenceBidForContainer(w http.ResponseWriter, r *http.Request, name, containerID string) {
+	q := s.inferenceQueue(name)
+	if q == nil {
+		notConfigured(w, name)
+		return
+	}
+	s.serveBid(w, r, q, containerID)
+}
+
+func (s *Server) handleInferenceCancelForContainer(w http.ResponseWriter, r *http.Request, name, containerID string) {
+	q := s.inferenceQueue(name)
+	if q == nil {
+		notConfigured(w, name)
 		return
 	}
 	if r.Method != http.MethodDelete {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	ok := s.ollama.CancelEntry(containerID)
 	writeJSON(w, map[string]interface{}{
-		"cancelled": ok,
+		"cancelled": q.CancelEntry(containerID),
 	})
 }
 
-func (s *Server) handleOllamaBidByIP(w http.ResponseWriter, r *http.Request) {
-	if s.ollama == nil {
-		writeError(w, http.StatusNotFound, fmt.Errorf("ollama not configured"))
-		return
-	}
-
-	ip := extractIP(r.RemoteAddr)
-	containerID := s.resolveContainerByIP(ip)
-	if containerID == "" {
-		writeError(w, http.StatusForbidden, fmt.Errorf("unknown container"))
-		return
-	}
-
-	switch r.Method {
-	case http.MethodGet:
-		writeJSON(w, map[string]interface{}{
-			"bid": s.ollama.GetBid(containerID),
-		})
-	case http.MethodPut:
-		var req struct {
-			Bid int64 `json:"bid"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, err)
+// inferenceBidByIPHandler serves GET/PUT /{provider}/bid for the calling
+// container, identified by source IP.
+func (s *Server) inferenceBidByIPHandler(name string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		q := s.inferenceQueue(name)
+		if q == nil {
+			notConfigured(w, name)
 			return
 		}
-		s.ollama.SetBid(containerID, req.Bid)
-		writeJSON(w, map[string]interface{}{
-			"bid": req.Bid,
-		})
-	default:
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		containerID := s.resolveContainerByIP(extractIP(r.RemoteAddr))
+		if containerID == "" {
+			writeError(w, http.StatusForbidden, fmt.Errorf("unknown container"))
+			return
+		}
+		s.serveBid(w, r, q, containerID)
 	}
 }
 
@@ -1047,7 +1093,8 @@ func (s *Server) handleProviders(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		// Return provider enabled states
 		result := map[string]interface{}{
-			"ollama_available": s.ollama != nil,
+			"ollama_available":   s.ollama != nil,
+			"lmstudio_available": s.lmstudio != nil,
 		}
 		if st, ok := s.proxy.(*proxy.SpendingTracker); ok {
 			result["enabled"] = st.GetEnabledHosts()
@@ -1111,17 +1158,20 @@ func (s *Server) buildConfigResponse() map[string]interface{} {
 		result["anthropic_enabled"] = enabled["api.anthropic.com"]
 		result["openai_enabled"] = enabled["api.openai.com"]
 		result["ollama_enabled"] = enabled["ollama"]
+		result["lmstudio_enabled"] = enabled["lmstudio"]
 		result["anthropic_key_set"] = st.HasAPIKey("api.anthropic.com")
 		result["openai_key_set"] = st.HasAPIKey("api.openai.com")
 	}
 
-	if s.ollama != nil {
-		cfg := s.ollama.GetConfig()
-		result["ollama_url"] = cfg.OllamaURL
-		result["ollama_models"] = cfg.AllowedModels
-		result["ollama_queue_size"] = cfg.MaxQueueSize
-		result["ollama_timeout"] = cfg.RequestTimeout.String()
-		result["ollama_default_bid"] = cfg.DefaultBid
+	for _, name := range inferenceProviders {
+		if q := s.inferenceQueue(name); q != nil {
+			cfg := q.GetConfig()
+			result[name+"_url"] = cfg.OllamaURL
+			result[name+"_models"] = cfg.AllowedModels
+			result[name+"_queue_size"] = cfg.MaxQueueSize
+			result[name+"_timeout"] = cfg.RequestTimeout.String()
+			result[name+"_default_bid"] = cfg.DefaultBid
+		}
 	}
 
 	s.webhookMu.RLock()
@@ -1134,18 +1184,22 @@ func (s *Server) buildConfigResponse() map[string]interface{} {
 }
 
 func (s *Server) applyConfig(st *proxy.SpendingTracker, req map[string]interface{}) error {
-	// Process ollama_url first so lazy init happens before other ollama keys
-	if urlVal, ok := req["ollama_url"]; ok {
+	// Process provider URLs first so lazy init happens before their other keys
+	for _, name := range inferenceProviders {
+		urlVal, ok := req[name+"_url"]
+		if !ok {
+			continue
+		}
 		str, ok := urlVal.(string)
 		if !ok {
-			return fmt.Errorf("ollama_url: expected string")
+			return fmt.Errorf("%s_url: expected string", name)
 		}
-		if s.ollama == nil {
-			s.initOllama(str, st)
+		if q := s.inferenceQueue(name); q == nil {
+			s.initInference(name, str, st)
 		} else {
-			s.ollama.SetOllamaURL(str)
+			q.SetOllamaURL(str)
 		}
-		delete(req, "ollama_url")
+		delete(req, name+"_url")
 	}
 
 	for key, val := range req {
@@ -1162,12 +1216,12 @@ func (s *Server) applyConfig(st *proxy.SpendingTracker, req map[string]interface
 				return fmt.Errorf("openai_enabled: expected bool")
 			}
 			st.EnableHost("api.openai.com", b)
-		case "ollama_enabled":
+		case "ollama_enabled", "lmstudio_enabled":
 			b, ok := val.(bool)
 			if !ok {
-				return fmt.Errorf("ollama_enabled: expected bool")
+				return fmt.Errorf("%s: expected bool", key)
 			}
-			st.EnableHost("ollama", b)
+			st.EnableHost(strings.TrimSuffix(key, "_enabled"), b)
 		case "anthropic_key":
 			keyVal, ok := val.(string)
 			if !ok {
@@ -1180,55 +1234,13 @@ func (s *Server) applyConfig(st *proxy.SpendingTracker, req map[string]interface
 				return fmt.Errorf("openai_key: expected string")
 			}
 			st.SetAPIKey("api.openai.com", keyVal)
-		case "ollama_models":
-			if s.ollama == nil {
-				return fmt.Errorf("ollama not configured")
+		case "ollama_models", "ollama_queue_size", "ollama_timeout", "ollama_default_bid",
+			"lmstudio_models", "lmstudio_queue_size", "lmstudio_timeout", "lmstudio_default_bid":
+			name, setting, _ := strings.Cut(key, "_")
+			if err := s.applyInferenceSetting(name, setting, val); err != nil {
+				return fmt.Errorf("%s: %w", key, err)
 			}
-			arr, ok := val.([]interface{})
-			if !ok {
-				return fmt.Errorf("ollama_models: expected array of strings")
-			}
-			models := make([]string, 0, len(arr))
-			for _, v := range arr {
-				m, ok := v.(string)
-				if !ok {
-					return fmt.Errorf("ollama_models: expected array of strings")
-				}
-				models = append(models, m)
-			}
-			s.ollama.SetAllowedModels(models)
-		case "ollama_queue_size":
-			if s.ollama == nil {
-				return fmt.Errorf("ollama not configured")
-			}
-			n, ok := val.(float64)
-			if !ok {
-				return fmt.Errorf("ollama_queue_size: expected number")
-			}
-			s.ollama.SetMaxQueueSize(int(n))
-		case "ollama_timeout":
-			if s.ollama == nil {
-				return fmt.Errorf("ollama not configured")
-			}
-			str, ok := val.(string)
-			if !ok {
-				return fmt.Errorf("ollama_timeout: expected duration string")
-			}
-			d, err := time.ParseDuration(str)
-			if err != nil {
-				return fmt.Errorf("ollama_timeout: %w", err)
-			}
-			s.ollama.SetRequestTimeout(d)
-		case "ollama_default_bid":
-			if s.ollama == nil {
-				return fmt.Errorf("ollama not configured")
-			}
-			n, ok := val.(float64)
-			if !ok {
-				return fmt.Errorf("ollama_default_bid: expected number")
-			}
-			s.ollama.SetDefaultBid(int64(n))
-		case "ollama_url":
+		case "ollama_url", "lmstudio_url":
 			// Handled before the loop (lazy init)
 		case "error_webhooks":
 			arr, ok := val.([]interface{})
@@ -1384,20 +1396,81 @@ func (s *Server) validateCurrentLimitsConsistent() error {
 	return nil
 }
 
-// initOllama lazily creates the Ollama queue when ollama_url is set at runtime
-// and the queue wasn't initialized at daemon startup.
-func (s *Server) initOllama(ollamaURL string, st *proxy.SpendingTracker) {
+// applyInferenceSetting applies one runtime setting ("models", "queue_size",
+// "timeout", "default_bid") to a provider's queue.
+func (s *Server) applyInferenceSetting(name, setting string, val interface{}) error {
+	q := s.inferenceQueue(name)
+	if q == nil {
+		return fmt.Errorf("%s not configured", name)
+	}
+	switch setting {
+	case "models":
+		arr, ok := val.([]interface{})
+		if !ok {
+			return fmt.Errorf("expected array of strings")
+		}
+		models := make([]string, 0, len(arr))
+		for _, v := range arr {
+			m, ok := v.(string)
+			if !ok {
+				return fmt.Errorf("expected array of strings")
+			}
+			models = append(models, m)
+		}
+		q.SetAllowedModels(models)
+	case "queue_size":
+		n, ok := val.(float64)
+		if !ok {
+			return fmt.Errorf("expected number")
+		}
+		q.SetMaxQueueSize(int(n))
+	case "timeout":
+		str, ok := val.(string)
+		if !ok {
+			return fmt.Errorf("expected duration string")
+		}
+		d, err := time.ParseDuration(str)
+		if err != nil {
+			return err
+		}
+		q.SetRequestTimeout(d)
+	case "default_bid":
+		n, ok := val.(float64)
+		if !ok {
+			return fmt.Errorf("expected number")
+		}
+		q.SetDefaultBid(int64(n))
+	default:
+		return fmt.Errorf("unknown setting")
+	}
+	return nil
+}
+
+// initInference lazily creates a provider's queue ("ollama" or "lmstudio")
+// when its URL is set at runtime and the queue wasn't created at startup.
+func (s *Server) initInference(name, serverURL string, st *proxy.SpendingTracker) {
+	provider := ollama.ProviderOllama
+	if name == "lmstudio" {
+		provider = ollama.ProviderLMStudio
+	}
 	cfg := ollama.Config{
-		OllamaURL:      ollamaURL,
+		Provider:       provider,
+		OllamaURL:      serverURL,
 		MaxQueueSize:   50,
 		RequestTimeout: 120 * time.Second,
 	}
-	s.ollama = ollama.NewQueue(cfg, s.proxy, s.store, s.bus)
-	s.ollama.SetActivityRecorder(func(containerID string, act proxy.ProxyActivity) {
+	q := ollama.NewQueue(cfg, s.proxy, s.store, s.bus)
+	q.SetActivityRecorder(func(containerID string, act proxy.ProxyActivity) {
 		st.RecordActivity(containerID, act)
 	})
-	st.SetOllamaHandler(s.ollama)
-	st.EnableHost("ollama", true)
+	if name == "lmstudio" {
+		s.lmstudio = q
+		st.SetLMStudioHandler(q)
+	} else {
+		s.ollama = q
+		st.SetOllamaHandler(q)
+	}
+	st.EnableHost(name, true)
 
 	// Restore persisted bids for existing containers
 	if containers, err := s.store.ListContainers(); err == nil {
@@ -1405,9 +1478,9 @@ func (s *Server) initOllama(ollamaURL string, st *proxy.SpendingTracker) {
 		for i, c := range containers {
 			ids[i] = c.ID
 		}
-		s.ollama.RestoreBids(ids)
+		q.RestoreBids(ids)
 	}
-	log.Printf("[api] Ollama proxy lazily initialized: %s", ollamaURL)
+	log.Printf("[api] %s proxy lazily initialized: %s", provider.Label, serverURL)
 }
 
 // sumContainerLimits returns the sum of per-container limits for the given limit type,
@@ -1577,10 +1650,10 @@ func (s *Server) handleSegmentRoutes(w http.ResponseWriter, r *http.Request) {
 				s.handleFreeze(w, r, containerID)
 			case "unfreeze":
 				s.handleUnfreeze(w, r, containerID)
-			case "ollama/bid":
-				s.handleOllamaBidForContainer(w, r, containerID)
-			case "ollama/queue":
-				s.handleOllamaCancelForContainer(w, r, containerID)
+			case "ollama/bid", "lmstudio/bid":
+				s.handleInferenceBidForContainer(w, r, strings.TrimSuffix(action, "/bid"), containerID)
+			case "ollama/queue", "lmstudio/queue":
+				s.handleInferenceCancelForContainer(w, r, strings.TrimSuffix(action, "/queue"), containerID)
 			default:
 				http.NotFound(w, r)
 			}
@@ -1929,6 +2002,7 @@ func (s *Server) handleSegmentFreezeAll(w http.ResponseWriter, r *http.Request, 
 	for _, c := range containers {
 		if err := s.enforcement.Freeze(c.ID); err == nil {
 			frozen = append(frozen, c.ID)
+			s.cancelInferencePending(c.ID)
 		}
 	}
 	writeJSON(w, map[string]interface{}{"frozen": frozen, "count": len(frozen)})
@@ -2247,9 +2321,7 @@ func (s *Server) handleFreeze(w http.ResponseWriter, r *http.Request, containerI
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if s.ollama != nil {
-		s.ollama.CancelAllPending(containerID)
-	}
+	s.cancelInferencePending(containerID)
 	writeJSON(w, map[string]string{"status": "frozen"})
 }
 
@@ -2290,8 +2362,8 @@ func (s *Server) handleFreezeAll(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			entry["status"] = "error"
 			entry["error"] = err.Error()
-		} else if s.ollama != nil {
-			s.ollama.CancelAllPending(c.ID)
+		} else {
+			s.cancelInferencePending(c.ID)
 		}
 		results = append(results, entry)
 	}
@@ -2459,6 +2531,7 @@ func (s *Server) handleDocs(w http.ResponseWriter, r *http.Request) {
 				Description: "Ollama queue management for shared GPU inference",
 				Endpoints: []endpoint{
 					{Method: "GET", Path: "/ollama/queue", Description: "Get current Ollama queue status"},
+					{Method: "DELETE", Path: "/ollama/queue", Description: "Cancel own pending request (container identified by source IP)"},
 					{Method: "GET", Path: "/ollama/models", Description: "Get list of allowed Ollama models"},
 					{Method: "GET", Path: "/ollama/bid", Description: "Get current bid for a container (container identified by source IP)"},
 					{Method: "PUT", Path: "/ollama/bid", Description: "Set bid for a container (container identified by source IP)"},
@@ -2468,9 +2541,23 @@ func (s *Server) handleDocs(w http.ResponseWriter, r *http.Request) {
 				},
 			},
 			{
+				Title:       "LM Studio",
+				Description: "LM Studio (incl. LM Link) bid queue; containers send Anthropic /v1/messages or OpenAI /v1/chat/completions requests through the proxy to the configured lmstudio-url",
+				Endpoints: []endpoint{
+					{Method: "GET", Path: "/lmstudio/queue", Description: "Get current LM Studio queue status"},
+					{Method: "DELETE", Path: "/lmstudio/queue", Description: "Cancel own pending request (container identified by source IP)"},
+					{Method: "GET", Path: "/lmstudio/models", Description: "Get list of allowed LM Studio models"},
+					{Method: "GET", Path: "/lmstudio/bid", Description: "Get own bid (container identified by source IP)"},
+					{Method: "PUT", Path: "/lmstudio/bid", Description: "Set own bid (container identified by source IP)"},
+					{Method: "GET", Path: "/containers/{id}/lmstudio/bid", Description: "Get LM Studio bid for a specific container"},
+					{Method: "PUT", Path: "/containers/{id}/lmstudio/bid", Description: "Set LM Studio bid for a specific container"},
+					{Method: "DELETE", Path: "/containers/{id}/lmstudio/queue", Description: "Cancel pending LM Studio request for a container"},
+				},
+			},
+			{
 				Title: "Providers",
 				Endpoints: []endpoint{
-					{Method: "GET", Path: "/providers", Description: "Get provider enabled states and Ollama availability"},
+					{Method: "GET", Path: "/providers", Description: "Get provider enabled states and Ollama/LM Studio availability"},
 					{Method: "PUT", Path: "/providers", Description: "Enable or disable provider hosts"},
 				},
 			},

@@ -247,6 +247,10 @@ Event types:
 | `ollama_dequeue` | Ollama inference request completed | Queue processor |
 | `ollama_cancel` | Ollama request cancelled/timed out | Queue timeout/cancel |
 | `ollama_bid_change` | Container's Ollama bid changed | `PUT /ollama/bid` |
+| `lmstudio_enqueue` | LM Studio inference request queued | Proxy → LM Studio queue |
+| `lmstudio_dequeue` | LM Studio inference request completed (incl. token usage) | Queue processor |
+| `lmstudio_cancel` | LM Studio request cancelled/timed out | Queue timeout/cancel |
+| `lmstudio_bid_change` | Container's LM Studio bid changed | `PUT /lmstudio/bid` |
 | `container_killed` | Container killed due to byte-second limit | Enforcement manager |
 | `container_frozen` | Container frozen (user-initiated) | `POST /containers/{id}/freeze` |
 | `container_unfrozen` | Container unfrozen | `POST /containers/{id}/unfreeze` |
@@ -539,13 +543,14 @@ Requests to non-tracked hosts (anything other than `api.openai.com` and `api.ant
 
 ### Provider enable/disable
 
-Each proxy target (OpenAI, Anthropic, Ollama) can be enabled or disabled at startup via env vars and at runtime via the API:
+Each proxy target (OpenAI, Anthropic, Ollama, LM Studio) can be enabled or disabled at startup via env vars and at runtime via the API:
 
 **Startup env vars:**
 ```
 DDL_ENABLE_OPENAI=true        # Default: true if DDL_OPENAI_API_KEY set
 DDL_ENABLE_ANTHROPIC=true     # Default: true if DDL_ANTHROPIC_API_KEY set
 DDL_ENABLE_OLLAMA=true        # Default: true if DDL_OLLAMA_URL set
+DDL_ENABLE_LMSTUDIO=true      # Default: true if DDL_LMSTUDIO_URL set
 ```
 
 **Runtime API** (full API, unix socket):
@@ -659,6 +664,49 @@ Wall-clock time includes model loading, VRAM allocation, prompt eval, and genera
 | `GET` | `/ollama/models` | List allowed models |
 | `PUT` | `/ollama/bid` | Set own bid (identified by source IP) |
 | `GET` | `/ollama/bid` | Get own bid |
+| `DELETE` | `/ollama/queue` | Cancel own pending request (identified by source IP) |
+
+## LM Studio inference proxy
+
+LM Studio (including models shared over LM Link) is a second local inference provider with the same bid queue and wall-clock billing as Ollama. It has its own queue, configuration, API and events; Ollama keeps working alongside it. LM Studio has no Ollama API, so containers use its Anthropic-compatible (`/v1/messages`) or OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`) endpoints.
+
+```bash
+# From inside a container: Anthropic Messages API through the shared proxy
+curl -x http://ddl-daemon:7180 http://host.docker.internal:1234/v1/messages \
+  -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' \
+  -d '{"model":"shell4b","max_tokens":1024,"messages":[{"role":"user","content":"Hello"}]}'
+```
+
+- **Routing**: requests whose host matches `DDL_LMSTUDIO_URL` go to the LM Studio queue. Matching includes the port when both the URL and the request have one, so Ollama and LM Studio can run on the same host (e.g. `:11434` and `:1234`).
+- **Paths**: only `POST /v1/messages`, `/v1/chat/completions` and `/v1/completions`; other paths return 404, other methods 405.
+- **Headers**: `Accept`, `Anthropic-Version` and `Anthropic-Beta` are forwarded; no API key is injected and credentials sent by the container are not forwarded. No token pricing: `cost = wall_seconds × bid`, as for Ollama.
+- **Queue**: same semantics as Ollama (bid priority, FIFO ties, one request per container, `queue_timeout` stripped, `stream` forced to `false`, 402 when the spending budget is used up, 400 for a model outside `DDL_LMSTUDIO_MODELS`). Freeze and container removal cancel pending requests.
+- **Token usage** (Anthropic `usage.input_tokens/output_tokens`, OpenAI `usage.prompt_tokens/completion_tokens`) is reported in `lmstudio_dequeue` events and proxy activity, for information only.
+- **Separate queues**: Ollama and LM Studio each run one request at a time, but the two queues are independent, so one Ollama and one LM Studio request can run at the same time.
+
+| Variable | Config key | Description | Default |
+|---|---|---|---|
+| `DDL_LMSTUDIO_URL` | `lmstudio-url` | LM Studio server URL (e.g. `http://host.docker.internal:1234`) | — (disabled) |
+| `DDL_LMSTUDIO_MODELS` | `lmstudio-models` | Comma-separated allowed model names | — (all allowed) |
+| `DDL_LMSTUDIO_MAX_QUEUE` | `lmstudio-queue-size` | Maximum queue size | `50` |
+| `DDL_LMSTUDIO_TIMEOUT` | `lmstudio-timeout` | Request timeout for the LM Studio HTTP call | `120s` |
+| `DDL_LMSTUDIO_DEFAULT_BID` | `lmstudio-default-bid` | Default bid in milli-cents per wall-second | `0` |
+| `DDL_ENABLE_LMSTUDIO` | `lmstudio-enabled` | Enable/disable the LM Studio proxy | `true` if URL set |
+
+LM Studio can also be configured at runtime without a restart: `ddl config set lmstudio-url http://host.docker.internal:1234`.
+
+API (the same shapes as the Ollama endpoints):
+
+| Method | Endpoint | API | Description |
+|---|---|---|---|
+| `GET` | `/lmstudio/queue` | both | View queue state |
+| `GET` | `/lmstudio/models` | both | List allowed models |
+| `PUT`/`GET` | `/lmstudio/bid` | TCP | Set/get own bid (identified by source IP) |
+| `DELETE` | `/lmstudio/queue` | TCP | Cancel own pending request (identified by source IP) |
+| `PUT`/`GET` | `/containers/{id}/lmstudio/bid` | unix socket | Set/get a container's bid |
+| `DELETE` | `/containers/{id}/lmstudio/queue` | unix socket | Cancel a container's pending request |
+
+Events: `lmstudio_enqueue`, `lmstudio_dequeue`, `lmstudio_cancel`, `lmstudio_bid_change` (same payloads as the `ollama_*` events).
 
 ## Value formats
 

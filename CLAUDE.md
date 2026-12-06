@@ -41,6 +41,12 @@ The daemon supports runtime configuration via `ddl config get` / `ddl config set
 | `ollama-queue-size` | int | yes | |
 | `ollama-timeout` | duration | yes | e.g. `2m`, `120s` |
 | `ollama-default-bid` | int | yes | milli-cents/wall-sec |
+| `lmstudio-enabled` | bool | yes | Enable/disable LM Studio proxy |
+| `lmstudio-url` | string | yes | LM Studio server URL (lazy init: no restart needed) |
+| `lmstudio-models` | list | yes | Comma-separated in CLI |
+| `lmstudio-queue-size` | int | yes | |
+| `lmstudio-timeout` | duration | yes | |
+| `lmstudio-default-bid` | int | yes | milli-cents/wall-sec |
 | `error-webhooks` | list | yes | Comma-separated webhook URLs |
 | `keep-limits-consistent` | bool | yes | Validate per-container vs global limits |
 
@@ -48,7 +54,7 @@ API: `GET /config` returns all config (keys masked), `PUT /config` accepts parti
 
 **Config persistence**: `PUT /config` changes are persisted to a JSON file (`config.json` in the same directory as the SQLite database). On daemon startup, persisted config is loaded and overlaid on environment variable defaults. Only explicitly set keys are persisted.
 
-**Disabled providers**: When a provider (Anthropic, OpenAI, Ollama) is disabled via config, requests from containers to that provider are blocked with HTTP 403 `{"error":"provider disabled in ddl proxy"}`. The check happens early in `proxyHandler` via `isDisabledProvider()` before any forwarding.
+**Disabled providers**: When a provider (Anthropic, OpenAI, Ollama, LM Studio) is disabled via config, requests from containers to that provider are blocked with HTTP 403 `{"error":"provider disabled in ddl proxy"}`. The check happens early in `proxyHandler` via `isDisabledProvider()` before any forwarding.
 
 **Keep-limits-consistent**: When `keep_limits_consistent` is enabled, the API validates that per-container and global limits stay consistent. Rule: for each limit type, `sum(all per-container limits) ≤ global limit`. On per-container `increase`: if sum would exceed global → HTTP 400 with `max_increase`. On per-container `set`: if would exceed → auto-cap to max allowed, HTTP 209 with `applied: "partial"`. On global `decrease` or `set` lower: if new global < sum of per-container limits → HTTP 400 with `min_value`. Cannot be enabled when current limits are already inconsistent. All limit PUT responses include enhanced fields: `old_value`, `operation`, `applied`.
 
@@ -62,11 +68,21 @@ Testing: `e2e/cli_proxy_test.sh` exercises the shared proxy end to end. Because 
 
 Legacy fallback: if no shared address is set, `RegisterContainer` opens a per-container listener on a random port. `ddld` always sets the shared address, so the fallback only applies when the proxy package is used on its own (e.g. in tests).
 
+## Local Inference Providers (Ollama, LM Studio)
+
+Both local providers use the same bid queue in `internal/ollama` (`ollama.Queue`), parameterised by an `ollama.Provider` descriptor (`ProviderOllama`, `ProviderLMStudio`): name (`ollama`/`lmstudio`, used for logs, activity host, `enabledHosts` key and the persisted bid usage key `<name>-bid`), accepted paths, forwarded headers, status for unknown paths (Ollama 400, LM Studio 404) and event types (`ollama_*`, `lmstudio_*`). `Config.OllamaURL` is the server base URL for either provider; a zero `Config.Provider` means Ollama.
+
+- **Paths**: Ollama `/api/chat`, `/api/generate`; LM Studio `/v1/messages` (Anthropic-compatible), `/v1/chat/completions`, `/v1/completions` (OpenAI-compatible). LM Studio has no Ollama API. LM Studio forwards `Accept`, `Anthropic-Version`, `Anthropic-Beta`; no API key injection, no token pricing.
+- **Billing**: `wall_seconds × bid` for both. Token usage (Anthropic, OpenAI or Ollama response format, `parseTokenUsage`) is informational: in dequeue events (`input_tokens`, `output_tokens`) and activity.
+- **Routing**: `SpendingTracker.inferenceFor(host)` checks LM Studio first, then Ollama, via `Queue.Matches` (hostname equal; ports must match when both the URL and the request have one), so both can share `host.docker.internal` on different ports. `isDisabledProvider` judges a matched inference host only by its own `enabledHosts[name]` flag.
+- **Queues are separate**: no shared GPU queue yet, so one Ollama and one LM Studio request can run concurrently.
+- **Wiring**: `cmd/ddld/main.go` `startInferenceQueue(provider, "OLLAMA"|"LMSTUDIO", ...)` reads `DDL_<PREFIX>_URL/_MODELS/_MAX_QUEUE/_TIMEOUT/_DEFAULT_BID` and `DDL_ENABLE_<PREFIX>`. In the API, `inferenceProviders` drives config keys (`<name>_url`, `_models`, `_queue_size`, `_timeout`, `_default_bid`, `_enabled`), lazy init on first `<name>_url` (`initInference`), routes `/{name}/queue|models|bid` (TCP: bid and `DELETE /{name}/queue` by source IP) and `/containers/{id}/{name}/bid|queue`. Freeze and container removal cancel/remove entries in both queues.
+
 ## Proxy Activity
 
 Per-container proxy activity is recorded in an in-memory ring buffer (last 20 entries per container) in `SpendingTracker`. Activity is recorded for:
 - Cloud API calls (Anthropic/OpenAI) — including request/response bodies (truncated to 4KB), model, tokens, cost, duration
-- Ollama requests — via `ActivityRecorder` callback from `ollama.Queue.processEntry()`
+- Ollama and LM Studio requests — via `ActivityRecorder` callback from `ollama.Queue.processEntry()` (activity `host` is `ollama` or `lmstudio`)
 - Blocked requests (403 disabled provider, 429 budget exceeded) — with error message
 
 API: `GET /containers/{id}/activity` returns `[]ProxyActivity`. Activity is also included in `GET /containers/{id}` response. The dashboard shows a "Recent Proxy Activity" table in the container detail panel with expandable rows for request/response bodies.
@@ -98,7 +114,7 @@ User-initiated freeze/unfreeze for pausing container lifetime. "Freeze" is disti
 
 **Re-freeze:** `Freeze()` on a container already marked frozen is not a no-op: if it is running but not Docker-paused (e.g. after `docker stop` + `docker start`), it is paused again. The enforcement loop itself does not re-check frozen containers (fast path, no Docker calls).
 
-**Per-container vs bulk:** `POST /containers/{id}/freeze` is exactly what `/freeze-all` and `/segments/{id}/freeze-all` do for each container (Docker pause + suspend byte-sec + cancel pending Ollama requests).
+**Per-container vs bulk:** `POST /containers/{id}/freeze` is exactly what `/freeze-all` and `/segments/{id}/freeze-all` do for each container (Docker pause + suspend byte-sec + cancel pending Ollama and LM Studio requests).
 
 **Implementation:** `frozen` column in SQLite, `frozen` map in `enforcement.Manager`, `isOtherPauseActive()` returns true when frozen. CLI: `ddl freeze/unfreeze/freeze-all/unfreeze-all`. API: `POST /containers/{id}/freeze`, `POST /containers/{id}/unfreeze`, `POST /freeze-all`, `POST /unfreeze-all`. Events: `container_frozen`, `container_unfrozen`. Ollama: `CancelAllPending()` on freeze cancels pending+active requests but keeps bid.
 
@@ -126,7 +142,7 @@ When the host Mac sleeps (lid close), Docker Desktop's Linux VM suspends. The da
 
 **Affected limits** (tick-based accumulation):
 - `ram-usage-bsec`, `disk-usage-bsec`, `ram-request-bsec`, `disk-request-bsec` — byte-second accumulation is skipped during detected sleep
-- Ollama wall-clock billing — sleep duration is subtracted from billed wall time
+- Ollama and LM Studio wall-clock billing — sleep duration is subtracted from billed wall time
 
 **Not affected** (hardware counters / token-based):
 - `cpu`, `ram`, `disk`, `net`, `disk-io-bytes`, `disk-io-ops`, `spending` (OpenAI/Anthropic)

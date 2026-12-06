@@ -1,3 +1,7 @@
+// Package ollama implements the bid-priority inference queue for local
+// inference servers reached through the DDL proxy. It serves Ollama and, with
+// a different Provider, LM Studio (Anthropic/OpenAI-compatible endpoints).
+// Requests are billed by wall-clock time × the container's bid.
 package ollama
 
 import (
@@ -6,21 +10,65 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/keneo/docker-dynamic-limits/internal/events"
+	"github.com/keneo/docker-dynamic-limits/internal/model"
 	"github.com/keneo/docker-dynamic-limits/internal/proxy"
 	"github.com/keneo/docker-dynamic-limits/internal/store"
 )
 
-// Config holds configuration for the Ollama inference queue.
+// Provider describes one inference server type served by a Queue.
+type Provider struct {
+	Name           string   // "ollama", "lmstudio": logs, activity host, enabledHosts key, bid store key "<name>-bid"
+	Label          string   // human-readable name for error messages
+	Paths          []string // POST paths accepted from containers
+	ForwardHeaders []string // request headers copied to the upstream request (besides Content-Type)
+	// UnknownPathStatus is returned for paths outside Paths (0 = 400).
+	UnknownPathStatus int
+	EnqueueEvent      events.EventType
+	DequeueEvent      events.EventType
+	CancelEvent       events.EventType
+	BidChangeEvent    events.EventType
+}
+
+// ProviderOllama is the Ollama API (/api/chat, /api/generate).
+var ProviderOllama = Provider{
+	Name:           "ollama",
+	Label:          "Ollama",
+	Paths:          []string{"/api/chat", "/api/generate"},
+	EnqueueEvent:   events.OllamaEnqueue,
+	DequeueEvent:   events.OllamaDequeue,
+	CancelEvent:    events.OllamaCancel,
+	BidChangeEvent: events.OllamaBidChange,
+}
+
+// ProviderLMStudio is LM Studio (incl. LM Link) via its Anthropic- and
+// OpenAI-compatible endpoints. No API key is injected and no token pricing
+// applies: billing is wall-clock time × bid, as for Ollama.
+var ProviderLMStudio = Provider{
+	Name:              "lmstudio",
+	Label:             "LM Studio",
+	Paths:             []string{"/v1/messages", "/v1/chat/completions", "/v1/completions"},
+	ForwardHeaders:    []string{"Accept", "Anthropic-Version", "Anthropic-Beta"},
+	UnknownPathStatus: http.StatusNotFound,
+	EnqueueEvent:      events.LMStudioEnqueue,
+	DequeueEvent:      events.LMStudioDequeue,
+	CancelEvent:       events.LMStudioCancel,
+	BidChangeEvent:    events.LMStudioBidChange,
+}
+
+// Config holds configuration for an inference queue.
 type Config struct {
-	OllamaURL      string        // e.g. http://192.168.1.100:11434
+	Provider       Provider      // zero value = ProviderOllama
+	OllamaURL      string        // server base URL, e.g. http://192.168.1.100:11434 or http://host.docker.internal:1234
 	AllowedModels  []string      // e.g. ["llama3.2:3b", "qwen3:8b"]
 	MaxQueueSize   int           // default 50
 	RequestTimeout time.Duration // timeout for Ollama HTTP call, default 120s
@@ -39,12 +87,13 @@ type result struct {
 type entry struct {
 	containerID string
 	model       string
-	path        string // original path from request (e.g. /api/chat)
-	body        []byte // request body (queue_timeout stripped, stream: false forced)
+	path        string      // original path from request (e.g. /api/chat)
+	header      http.Header // forwarded request headers (Provider.ForwardHeaders)
+	body        []byte      // request body (queue_timeout stripped, stream: false forced)
 	bid         int64
 	enqueuedAt  time.Time
 	timeout     time.Duration // 0 = unlimited
-	resultCh    chan *result   // buffered(1)
+	resultCh    chan *result  // buffered(1)
 	cancelled   int32         // atomic flag
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -104,6 +153,9 @@ func NewQueue(cfg Config, px proxy.SpendingProxy, st store.DataStore, bus *event
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = 120 * time.Second
 	}
+	if cfg.Provider.Name == "" {
+		cfg.Provider = ProviderOllama
+	}
 
 	q := &Queue{
 		cfg:    cfg,
@@ -137,7 +189,20 @@ func (q *Queue) Stop() {
 	}
 }
 
-// HandleRequest is the main inference handler, called from the proxy when host matches Ollama.
+// Name returns the provider name ("ollama", "lmstudio").
+func (q *Queue) Name() string { return q.cfg.Provider.Name }
+
+func (q *Queue) pathAllowed(path string) bool {
+	for _, p := range q.cfg.Provider.Paths {
+		if p == path {
+			return true
+		}
+	}
+	return false
+}
+
+// HandleRequest is the main inference handler, called from the proxy when the
+// request host matches this queue's server URL.
 func (q *Queue) HandleRequest(containerID string, w http.ResponseWriter, r *http.Request) {
 	// Only allow POST to inference paths
 	if r.Method != http.MethodPost {
@@ -145,8 +210,18 @@ func (q *Queue) HandleRequest(containerID string, w http.ResponseWriter, r *http
 		return
 	}
 	path := r.URL.Path
-	if path != "/api/chat" && path != "/api/generate" {
-		http.Error(w, `{"error":"only /api/chat and /api/generate are supported"}`, http.StatusBadRequest)
+	if !q.pathAllowed(path) {
+		paths := q.cfg.Provider.Paths
+		list := paths[len(paths)-1]
+		if len(paths) > 1 {
+			list = strings.Join(paths[:len(paths)-1], ", ") + " and " + list
+		}
+		msg, _ := json.Marshal(map[string]string{"error": "only " + list + " are supported"})
+		status := q.cfg.Provider.UnknownPathStatus
+		if status == 0 {
+			status = http.StatusBadRequest
+		}
+		http.Error(w, string(msg), status)
 		return
 	}
 
@@ -236,11 +311,19 @@ func (q *Queue) HandleRequest(containerID string, w http.ResponseWriter, r *http
 		return
 	}
 
+	fwd := http.Header{}
+	for _, h := range q.cfg.Provider.ForwardHeaders {
+		if v := r.Header.Get(h); v != "" {
+			fwd.Set(h, v)
+		}
+	}
+
 	ctx, cancel := context.WithCancel(r.Context())
 	e := &entry{
 		containerID: containerID,
 		model:       modelName,
 		path:        path,
+		header:      fwd,
 		body:        cleanBody,
 		bid:         bid,
 		enqueuedAt:  time.Now(),
@@ -256,7 +339,7 @@ func (q *Queue) HandleRequest(containerID string, w http.ResponseWriter, r *http
 
 	// Emit enqueue event
 	if q.bus != nil {
-		q.bus.PublishData(events.OllamaEnqueue, containerID, events.OllamaEnqueueData{
+		q.bus.PublishData(q.cfg.Provider.EnqueueEvent, containerID, events.OllamaEnqueueData{
 			Model: modelName,
 			Bid:   bid,
 		})
@@ -295,7 +378,7 @@ func (q *Queue) HandleRequest(containerID string, w http.ResponseWriter, r *http
 		e.cancel()
 		q.removeEntry(e)
 		if q.bus != nil {
-			q.bus.PublishData(events.OllamaCancel, containerID, events.OllamaCancelData{Reason: "timeout"})
+			q.bus.PublishData(q.cfg.Provider.CancelEvent, containerID, events.OllamaCancelData{Reason: "timeout"})
 		}
 		http.Error(w, `{"error":"queue timeout"}`, http.StatusRequestTimeout)
 
@@ -304,7 +387,7 @@ func (q *Queue) HandleRequest(containerID string, w http.ResponseWriter, r *http
 		e.cancel()
 		q.removeEntry(e)
 		if q.bus != nil {
-			q.bus.PublishData(events.OllamaCancel, containerID, events.OllamaCancelData{Reason: "cancelled"})
+			q.bus.PublishData(q.cfg.Provider.CancelEvent, containerID, events.OllamaCancelData{Reason: "cancelled"})
 		}
 	}
 }
@@ -324,10 +407,10 @@ func (q *Queue) SetBid(containerID string, bid int64) {
 	q.sortEntries()
 	// Persist to store
 	if q.store != nil {
-		q.store.SetUsage(containerID, "ollama-bid", bid)
+		q.store.SetUsage(containerID, model.LimitType(q.cfg.Provider.Name+"-bid"), bid)
 	}
 	if q.bus != nil {
-		q.bus.PublishData(events.OllamaBidChange, containerID, events.OllamaBidChangeData{Bid: bid})
+		q.bus.PublishData(q.cfg.Provider.BidChangeEvent, containerID, events.OllamaBidChangeData{Bid: bid})
 	}
 }
 
@@ -346,10 +429,10 @@ func (q *Queue) RestoreBids(containerIDs []string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for _, id := range containerIDs {
-		bid, err := q.store.GetUsage(id, "ollama-bid")
+		bid, err := q.store.GetUsage(id, model.LimitType(q.cfg.Provider.Name+"-bid"))
 		if err == nil && bid > 0 {
 			q.bids[id] = bid
-			log.Printf("[ollama] restored bid for %s: %d milli-cents/wall-sec", id, bid)
+			log.Printf("[%s] restored bid for %s: %d milli-cents/wall-sec", q.cfg.Provider.Name, id, bid)
 		}
 	}
 }
@@ -364,7 +447,7 @@ func (q *Queue) CancelEntry(containerID string) bool {
 			e.resultCh <- &result{err: fmt.Errorf("cancelled")}
 			q.entries = append(q.entries[:i], q.entries[i+1:]...)
 			if q.bus != nil {
-				q.bus.PublishData(events.OllamaCancel, containerID, events.OllamaCancelData{Reason: "cancelled"})
+				q.bus.PublishData(q.cfg.Provider.CancelEvent, containerID, events.OllamaCancelData{Reason: "cancelled"})
 			}
 			return true
 		}
@@ -386,7 +469,7 @@ func (q *Queue) CancelAllPending(containerID string) {
 				e.cancel()
 				e.resultCh <- &result{err: fmt.Errorf("container frozen")}
 				if q.bus != nil {
-					q.bus.PublishData(events.OllamaCancel, containerID, events.OllamaCancelData{Reason: "frozen"})
+					q.bus.PublishData(q.cfg.Provider.CancelEvent, containerID, events.OllamaCancelData{Reason: "frozen"})
 				}
 			}
 		} else {
@@ -415,7 +498,7 @@ func (q *Queue) RemoveContainer(containerID string) {
 				e.cancel()
 				e.resultCh <- &result{err: fmt.Errorf("container removed")}
 				if q.bus != nil {
-					q.bus.PublishData(events.OllamaCancel, containerID, events.OllamaCancelData{Reason: "removed"})
+					q.bus.PublishData(q.cfg.Provider.CancelEvent, containerID, events.OllamaCancelData{Reason: "removed"})
 				}
 			}
 		} else {
@@ -521,13 +604,39 @@ func (q *Queue) SetOllamaURL(u string) {
 	q.cfg.OllamaURL = u
 }
 
-// OllamaHost returns the host portion of the configured Ollama URL.
+// OllamaHost returns the host portion of the configured server URL.
 func (q *Queue) OllamaHost() string {
-	u, err := url.Parse(q.cfg.OllamaURL)
+	q.mu.Lock()
+	raw := q.cfg.OllamaURL
+	q.mu.Unlock()
+	u, err := url.Parse(raw)
 	if err != nil {
 		return ""
 	}
 	return u.Hostname()
+}
+
+// Matches reports whether a proxied request host ("host" or "host:port")
+// targets this queue's server. The hostname must match; when both the
+// configured URL and the request carry a port, the ports must match too, so
+// two servers on one host (e.g. Ollama :11434 and LM Studio :1234) are told
+// apart.
+func (q *Queue) Matches(reqHost string) bool {
+	q.mu.Lock()
+	raw := q.cfg.OllamaURL
+	q.mu.Unlock()
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	host, port, err := net.SplitHostPort(reqHost)
+	if err != nil {
+		host, port = reqHost, ""
+	}
+	if host != u.Hostname() {
+		return false
+	}
+	return port == "" || u.Port() == "" || port == u.Port()
 }
 
 // processLoop is the queue processor goroutine.
@@ -581,6 +690,11 @@ func (q *Queue) processEntry(e *entry) {
 		e.resultCh <- &result{err: fmt.Errorf("create request: %w", err)}
 		return
 	}
+	for k, vv := range e.header {
+		for _, v := range vv {
+			req.Header.Add(k, v)
+		}
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Body = io.NopCloser(jsonReader(e.body))
 	req.ContentLength = int64(len(e.body))
@@ -596,7 +710,7 @@ func (q *Queue) processEntry(e *entry) {
 	}
 
 	if err != nil {
-		e.resultCh <- &result{err: fmt.Errorf("ollama request: %w", err)}
+		e.resultCh <- &result{err: fmt.Errorf("%s request: %w", q.cfg.Provider.Name, err)}
 		return
 	}
 	defer resp.Body.Close()
@@ -613,17 +727,21 @@ func (q *Queue) processEntry(e *entry) {
 		q.proxy.AddSpending(e.containerID, costMilliCents)
 	}
 
+	inTok, outTok := parseTokenUsage(body)
+
 	// Emit dequeue event
 	if q.bus != nil {
-		q.bus.PublishData(events.OllamaDequeue, e.containerID, events.OllamaDequeueData{
-			Model:       e.model,
-			WallSeconds: wallSeconds,
-			Cost:        costMilliCents,
+		q.bus.PublishData(q.cfg.Provider.DequeueEvent, e.containerID, events.OllamaDequeueData{
+			Model:        e.model,
+			WallSeconds:  wallSeconds,
+			Cost:         costMilliCents,
+			InputTokens:  inTok,
+			OutputTokens: outTok,
 		})
 	}
 
-	log.Printf("[ollama] container %s: %s completed in %.1fs, cost=%d milli-cents (bid=%d)",
-		e.containerID, e.model, wallSeconds, costMilliCents, e.bid)
+	log.Printf("[%s] container %s: %s completed in %.1fs, cost=%d milli-cents (bid=%d, tokens %d in / %d out)",
+		q.cfg.Provider.Name, e.containerID, e.model, wallSeconds, costMilliCents, e.bid, inTok, outTok)
 
 	// Record activity
 	q.mu.Lock()
@@ -640,13 +758,15 @@ func (q *Queue) processEntry(e *entry) {
 		}
 		recorder(e.containerID, proxy.ProxyActivity{
 			Timestamp:    end,
-			Host:         "ollama",
+			Host:         q.cfg.Provider.Name,
 			Path:         e.path,
 			Method:       "POST",
 			RequestBody:  reqBody,
 			StatusCode:   resp.StatusCode,
 			ResponseBody: respBody,
 			Model:        e.model,
+			InputTokens:  inTok,
+			OutputTokens: outTok,
 			CostMicro:    costMilliCents * 1_000, // milli-cents → micro-cents
 			DurationMs:   int64(wallSeconds * 1000),
 		})
@@ -738,6 +858,35 @@ func (q *Queue) isModelAllowed(model string) bool {
 		}
 	}
 	return false
+}
+
+// parseTokenUsage extracts token counts from an inference response, if any:
+// Anthropic (usage.input_tokens/output_tokens), OpenAI
+// (usage.prompt_tokens/completion_tokens) or Ollama
+// (prompt_eval_count/eval_count). Token counts are informational only;
+// billing is by wall-clock time.
+func parseTokenUsage(body []byte) (in, out int64) {
+	var r struct {
+		Usage struct {
+			InputTokens      int64 `json:"input_tokens"`
+			OutputTokens     int64 `json:"output_tokens"`
+			PromptTokens     int64 `json:"prompt_tokens"`
+			CompletionTokens int64 `json:"completion_tokens"`
+		} `json:"usage"`
+		PromptEvalCount int64 `json:"prompt_eval_count"`
+		EvalCount       int64 `json:"eval_count"`
+	}
+	if json.Unmarshal(body, &r) != nil {
+		return 0, 0
+	}
+	switch {
+	case r.Usage.InputTokens > 0 || r.Usage.OutputTokens > 0:
+		return r.Usage.InputTokens, r.Usage.OutputTokens
+	case r.Usage.PromptTokens > 0 || r.Usage.CompletionTokens > 0:
+		return r.Usage.PromptTokens, r.Usage.CompletionTokens
+	default:
+		return r.PromptEvalCount, r.EvalCount
+	}
 }
 
 type byteReader struct {

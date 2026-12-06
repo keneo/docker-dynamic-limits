@@ -46,6 +46,10 @@ Event types:
   ollama_dequeue             An Ollama inference request completed
   ollama_cancel              An Ollama inference request was cancelled
   ollama_bid_change          A container's Ollama bid was changed
+  lmstudio_enqueue           An LM Studio inference request was queued
+  lmstudio_dequeue           An LM Studio inference request completed
+  lmstudio_cancel            An LM Studio inference request was cancelled
+  lmstudio_bid_change        A container's LM Studio bid was changed
 
 Event payloads (visible with --raw):
   All events include: type, container_id, timestamp, data
@@ -67,9 +71,10 @@ Event payloads (visible with --raw):
   proxy_upstream_error       {host, status_code, error_type, error_message, request_id}
   system_sleep               {duration_seconds}
   ollama_enqueue             {model, bid}
-  ollama_dequeue             {model, wall_seconds, cost}
+  ollama_dequeue             {model, wall_seconds, cost, input_tokens?, output_tokens?}
   ollama_cancel              {reason}
   ollama_bid_change          {bid}
+  lmstudio_*                 same payloads as the ollama_* events
 
 Examples:
   ddl events                                    # stream all events
@@ -219,7 +224,7 @@ Use --sock or DDL_SOCK to connect via unix socket, or --api to connect via TCP.`
 					}
 				case "container_remove":
 					fmt.Println("  removed")
-				case "ollama_enqueue":
+				case "ollama_enqueue", "lmstudio_enqueue":
 					var d struct {
 						Model string `json:"model"`
 						Bid   int64  `json:"bid"`
@@ -227,23 +232,29 @@ Use --sock or DDL_SOCK to connect via unix socket, or --api to connect via TCP.`
 					if json.Unmarshal(evt.Data, &d) == nil {
 						fmt.Printf("  model=%s bid=%d milli-cents/wall-sec\n", d.Model, d.Bid)
 					}
-				case "ollama_dequeue":
+				case "ollama_dequeue", "lmstudio_dequeue":
 					var d struct {
-						Model       string  `json:"model"`
-						WallSeconds float64 `json:"wall_seconds"`
-						Cost        int64   `json:"cost"`
+						Model        string  `json:"model"`
+						WallSeconds  float64 `json:"wall_seconds"`
+						Cost         int64   `json:"cost"`
+						InputTokens  int64   `json:"input_tokens"`
+						OutputTokens int64   `json:"output_tokens"`
 					}
 					if json.Unmarshal(evt.Data, &d) == nil {
-						fmt.Printf("  model=%s wall=%.1fs cost=%d milli-cents\n", d.Model, d.WallSeconds, d.Cost)
+						fmt.Printf("  model=%s wall=%.1fs cost=%d milli-cents", d.Model, d.WallSeconds, d.Cost)
+						if d.InputTokens > 0 || d.OutputTokens > 0 {
+							fmt.Printf(" tokens=%d/%d", d.InputTokens, d.OutputTokens)
+						}
+						fmt.Println()
 					}
-				case "ollama_cancel":
+				case "ollama_cancel", "lmstudio_cancel":
 					var d struct {
 						Reason string `json:"reason"`
 					}
 					if json.Unmarshal(evt.Data, &d) == nil {
 						fmt.Printf("  reason=%s\n", d.Reason)
 					}
-				case "ollama_bid_change":
+				case "ollama_bid_change", "lmstudio_bid_change":
 					var d struct {
 						Bid int64 `json:"bid"`
 					}

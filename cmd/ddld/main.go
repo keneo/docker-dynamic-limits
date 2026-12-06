@@ -147,34 +147,14 @@ func main() {
 		log.Printf("warning: failed to start enforcement for existing containers: %v", err)
 	}
 
-	// Ollama queue
-	var oq *ollama.Queue
-	ollamaURL := os.Getenv("DDL_OLLAMA_URL")
-	if ollamaURL != "" && envBoolOr("DDL_ENABLE_OLLAMA", true) {
-		cfg := ollama.Config{
-			OllamaURL:      ollamaURL,
-			AllowedModels:  parseCSV(os.Getenv("DDL_OLLAMA_MODELS")),
-			MaxQueueSize:   parseIntOr(os.Getenv("DDL_OLLAMA_MAX_QUEUE"), 50),
-			RequestTimeout: parseDurationOr(os.Getenv("DDL_OLLAMA_TIMEOUT"), 120*time.Second),
-			DefaultBid:     int64(parseIntOr(os.Getenv("DDL_OLLAMA_DEFAULT_BID"), 0)),
-		}
-		oq = ollama.NewQueue(cfg, px, st, bus)
-		oq.SetActivityRecorder(func(containerID string, act proxy.ProxyActivity) {
-			px.RecordActivity(containerID, act)
-		})
-		px.SetOllamaHandler(oq)
-		px.EnableHost("ollama", true)
+	// Local inference queues (bid-priority, billed wall-clock × bid)
+	oq := startInferenceQueue(ollama.ProviderOllama, "OLLAMA", px, st, bus)
+	if oq != nil {
 		defer oq.Stop()
-		log.Printf("Ollama proxy configured: %s (models: %v)", ollamaURL, cfg.AllowedModels)
-
-		// Restore persisted bids for existing containers
-		if containers, err := st.ListContainers(); err == nil {
-			ids := make([]string, len(containers))
-			for i, c := range containers {
-				ids[i] = c.ID
-			}
-			oq.RestoreBids(ids)
-		}
+	}
+	lq := startInferenceQueue(ollama.ProviderLMStudio, "LMSTUDIO", px, st, bus)
+	if lq != nil {
+		defer lq.Stop()
 	}
 
 	// Start scope enforcement (host + all segments)
@@ -183,6 +163,9 @@ func main() {
 	// Create API server with config persistence
 	configPath := filepath.Join(filepath.Dir(*dbPath), "config.json")
 	srv := api.NewServer(st, dc, em, px, bus, oq, configPath)
+	if lq != nil {
+		srv.SetLMStudioQueue(lq)
+	}
 
 	// Load persisted config (overlay on top of env var defaults)
 	srv.LoadPersistedConfig()
@@ -264,6 +247,46 @@ func main() {
 		os.Remove(*sock)
 	}
 	log.Println("ddld stopped")
+}
+
+// startInferenceQueue creates a provider's queue from DDL_<PREFIX>_URL,
+// _MODELS, _MAX_QUEUE, _TIMEOUT, _DEFAULT_BID and DDL_ENABLE_<PREFIX>, wires it
+// into the proxy and restores persisted bids. Returns nil when the URL is unset
+// or the provider is disabled.
+func startInferenceQueue(provider ollama.Provider, prefix string, px *proxy.SpendingTracker, st *store.Store, bus *events.Bus) *ollama.Queue {
+	serverURL := os.Getenv("DDL_" + prefix + "_URL")
+	if serverURL == "" || !envBoolOr("DDL_ENABLE_"+prefix, true) {
+		return nil
+	}
+	cfg := ollama.Config{
+		Provider:       provider,
+		OllamaURL:      serverURL,
+		AllowedModels:  parseCSV(os.Getenv("DDL_" + prefix + "_MODELS")),
+		MaxQueueSize:   parseIntOr(os.Getenv("DDL_"+prefix+"_MAX_QUEUE"), 50),
+		RequestTimeout: parseDurationOr(os.Getenv("DDL_"+prefix+"_TIMEOUT"), 120*time.Second),
+		DefaultBid:     int64(parseIntOr(os.Getenv("DDL_"+prefix+"_DEFAULT_BID"), 0)),
+	}
+	q := ollama.NewQueue(cfg, px, st, bus)
+	q.SetActivityRecorder(func(containerID string, act proxy.ProxyActivity) {
+		px.RecordActivity(containerID, act)
+	})
+	if provider.Name == "lmstudio" {
+		px.SetLMStudioHandler(q)
+	} else {
+		px.SetOllamaHandler(q)
+	}
+	px.EnableHost(provider.Name, true)
+	log.Printf("%s proxy configured: %s (models: %v)", provider.Label, serverURL, cfg.AllowedModels)
+
+	// Restore persisted bids for existing containers
+	if containers, err := st.ListContainers(); err == nil {
+		ids := make([]string, len(containers))
+		for i, c := range containers {
+			ids[i] = c.ID
+		}
+		q.RestoreBids(ids)
+	}
+	return q
 }
 
 func dirOf(path string) string {

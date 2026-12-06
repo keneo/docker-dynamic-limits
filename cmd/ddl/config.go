@@ -32,6 +32,12 @@ var configKeys = map[string]configKeyInfo{
 	"ollama-queue-size": {jsonKey: "ollama_queue_size", keyType: "int"},
 	"ollama-timeout":    {jsonKey: "ollama_timeout", keyType: "duration"},
 	"ollama-default-bid":      {jsonKey: "ollama_default_bid", keyType: "int"},
+	"lmstudio-enabled":        {jsonKey: "lmstudio_enabled", keyType: "bool"},
+	"lmstudio-url":            {jsonKey: "lmstudio_url", keyType: "string"},
+	"lmstudio-models":         {jsonKey: "lmstudio_models", keyType: "stringlist"},
+	"lmstudio-queue-size":     {jsonKey: "lmstudio_queue_size", keyType: "int"},
+	"lmstudio-timeout":        {jsonKey: "lmstudio_timeout", keyType: "duration"},
+	"lmstudio-default-bid":    {jsonKey: "lmstudio_default_bid", keyType: "int"},
 	"error-webhooks":          {jsonKey: "error_webhooks", keyType: "stringlist"},
 	"keep-limits-consistent":  {jsonKey: "keep_limits_consistent", keyType: "bool"},
 }
@@ -48,6 +54,12 @@ var configDisplayOrder = []string{
 	"ollama-queue-size",
 	"ollama-timeout",
 	"ollama-default-bid",
+	"lmstudio-enabled",
+	"lmstudio-url",
+	"lmstudio-models",
+	"lmstudio-queue-size",
+	"lmstudio-timeout",
+	"lmstudio-default-bid",
 	"error-webhooks",
 	"keep-limits-consistent",
 }
@@ -67,6 +79,8 @@ Examples:
   ddl config set anthropic-key sk-ant-xxx
   ddl config set ollama-models "llama3.2:3b,qwen3:8b"
   ddl config set ollama-queue-size 100
+  ddl config set lmstudio-url http://host.docker.internal:1234
+  ddl config set lmstudio-models shell4b
   ddl config set openai-enabled false`,
 	}
 
@@ -119,10 +133,17 @@ Keys:
   ollama-queue-size    int      Max queue size
   ollama-timeout       duration Request timeout (e.g. 2m, 120s)
   ollama-default-bid   int      Default bid in milli-cents/wall-sec
+  lmstudio-enabled     bool     Enable/disable LM Studio proxy
+  lmstudio-url         string   LM Studio server URL (e.g. http://host.docker.internal:1234)
+  lmstudio-models      list     Comma-separated model allowlist
+  lmstudio-queue-size  int      Max queue size
+  lmstudio-timeout     duration Request timeout (e.g. 5m)
+  lmstudio-default-bid int      Default bid in milli-cents/wall-sec
   error-webhooks       list     Comma-separated webhook URLs for upstream API errors
   keep-limits-consistent bool   Validate per-container vs global limits consistency
 
-Note: ollama-url changes take effect for the next queued request.`,
+Note: ollama-url and lmstudio-url changes take effect for the next queued
+request. Setting a URL for the first time creates that provider's queue.`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			key, valueStr := args[0], args[1]

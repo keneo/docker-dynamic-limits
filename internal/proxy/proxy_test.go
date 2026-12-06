@@ -1,6 +1,10 @@
 package proxy
 
 import (
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -336,5 +340,63 @@ func TestOllamaHostDispatch(t *testing.T) {
 	// Without Ollama configured, isOllamaHost always false
 	if st.isOllamaHost("192.168.1.100") {
 		t.Error("should not be Ollama host without handler")
+	}
+}
+
+// fakeInference records which containers it served and matches host:port.
+type fakeInference struct {
+	host, port string
+	served     []string
+}
+
+func (f *fakeInference) HandleRequest(containerID string, w http.ResponseWriter, r *http.Request) {
+	f.served = append(f.served, containerID)
+	w.WriteHeader(http.StatusTeapot)
+}
+
+func (f *fakeInference) OllamaHost() string { return f.host }
+
+func (f *fakeInference) Matches(h string) bool {
+	host, port, err := net.SplitHostPort(h)
+	if err != nil {
+		host, port = h, ""
+	}
+	return host == f.host && (port == "" || port == f.port)
+}
+
+func TestInferenceDispatchSameHostDifferentPorts(t *testing.T) {
+	st := NewSpendingTracker(nil)
+	oq := &fakeInference{host: "host.docker.internal", port: "11434"}
+	lq := &fakeInference{host: "host.docker.internal", port: "1234"}
+	st.SetOllamaHandler(oq)
+	st.SetLMStudioHandler(lq)
+	st.EnableHost("ollama", true)
+	st.EnableHost("lmstudio", true)
+
+	send := func(host string) int {
+		req := httptest.NewRequest(http.MethodPost, "http://"+host+"/v1/messages", strings.NewReader("{}"))
+		req.Host = host
+		w := httptest.NewRecorder()
+		st.proxyHandler("c1").ServeHTTP(w, req)
+		return w.Code
+	}
+
+	if code := send("host.docker.internal:1234"); code != http.StatusTeapot || len(lq.served) != 1 || len(oq.served) != 0 {
+		t.Errorf(":1234 → code %d, lmstudio %d, ollama %d; want LM Studio", code, len(lq.served), len(oq.served))
+	}
+	if code := send("host.docker.internal:11434"); code != http.StatusTeapot || len(oq.served) != 1 || len(lq.served) != 1 {
+		t.Errorf(":11434 → code %d, lmstudio %d, ollama %d; want Ollama", code, len(lq.served), len(oq.served))
+	}
+	if !st.isOllamaHost("host.docker.internal:11434") || st.isOllamaHost("host.docker.internal:1234") {
+		t.Error("isOllamaHost must follow the port")
+	}
+
+	// Disabling LM Studio blocks only LM Studio.
+	st.EnableHost("lmstudio", false)
+	if code := send("host.docker.internal:1234"); code != http.StatusForbidden {
+		t.Errorf("disabled LM Studio: code %d, want 403", code)
+	}
+	if code := send("host.docker.internal:11434"); code != http.StatusTeapot {
+		t.Errorf("Ollama with LM Studio disabled: code %d, want served", code)
 	}
 }

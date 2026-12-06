@@ -35,6 +35,13 @@ type OllamaHandler interface {
 	OllamaHost() string
 }
 
+// InferenceHandler dispatches requests for a local inference server (e.g.
+// LM Studio) whose host is matched including the port.
+type InferenceHandler interface {
+	HandleRequest(containerID string, w http.ResponseWriter, r *http.Request)
+	Matches(host string) bool
+}
+
 // SpendingTracker tracks API spending per container via an HTTP forward proxy.
 type SpendingTracker struct {
 	mu       sync.RWMutex
@@ -58,6 +65,8 @@ type SpendingTracker struct {
 	enabledHosts map[string]bool
 	// ollamaQueue handles Ollama inference requests (nil when Ollama not configured)
 	ollamaQueue OllamaHandler
+	// lmstudioQueue handles LM Studio inference requests (nil when not configured)
+	lmstudioQueue InferenceHandler
 	// activity stores recent proxy requests per container
 	activity map[string][]ProxyActivity
 	// onUpstreamError is called when an upstream API returns an error response
@@ -440,16 +449,54 @@ func truncateBody(b []byte) string {
 }
 
 func (st *SpendingTracker) isOllamaHost(host string) bool {
-	st.mu.RLock()
-	defer st.mu.RUnlock()
-	if st.ollamaQueue == nil || !st.enabledHosts["ollama"] {
+	name, h := st.inferenceFor(host)
+	if h == nil || name != "ollama" {
 		return false
 	}
-	return stripPort(host) == st.ollamaQueue.OllamaHost()
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	return st.enabledHosts["ollama"]
+}
+
+// SetLMStudioHandler sets the handler for LM Studio inference requests.
+func (st *SpendingTracker) SetLMStudioHandler(h InferenceHandler) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.lmstudioQueue = h
+}
+
+// inferenceFor returns the local inference provider ("lmstudio", "ollama")
+// whose server a request host targets, regardless of whether it is enabled.
+// LM Studio is checked first: it matches host and port, while Ollama matches
+// by hostname, so both may run on one host on different ports.
+func (st *SpendingTracker) inferenceFor(host string) (string, func(string, http.ResponseWriter, *http.Request)) {
+	st.mu.RLock()
+	lq, oq := st.lmstudioQueue, st.ollamaQueue
+	st.mu.RUnlock()
+	if lq != nil && lq.Matches(host) {
+		return "lmstudio", lq.HandleRequest
+	}
+	if oq != nil {
+		if m, ok := oq.(interface{ Matches(string) bool }); ok {
+			if m.Matches(host) {
+				return "ollama", oq.HandleRequest
+			}
+		} else if stripPort(host) == oq.OllamaHost() {
+			return "ollama", oq.HandleRequest
+		}
+	}
+	return "", nil
 }
 
 // isDisabledProvider returns true if the host is a known provider that is explicitly disabled.
 func (st *SpendingTracker) isDisabledProvider(host string) bool {
+	// Check local inference hosts (LM Studio, Ollama) first: they may share
+	// a hostname with nothing else, but must be judged by their own flag.
+	if name, handler := st.inferenceFor(host); handler != nil {
+		st.mu.RLock()
+		defer st.mu.RUnlock()
+		return !st.enabledHosts[name]
+	}
 	h := stripPort(host)
 	st.mu.RLock()
 	defer st.mu.RUnlock()
@@ -458,10 +505,6 @@ func (st *SpendingTracker) isDisabledProvider(host string) bool {
 		if len(st.enabledHosts) > 0 && !st.enabledHosts[h] {
 			return true
 		}
-	}
-	// Check Ollama host
-	if st.ollamaQueue != nil && h == st.ollamaQueue.OllamaHost() && !st.enabledHosts["ollama"] {
-		return true
 	}
 	return false
 }
@@ -482,15 +525,10 @@ func (st *SpendingTracker) proxyHandler(containerID string) http.Handler {
 			return
 		}
 
-		// Dispatch Ollama requests to the queue handler
-		if st.isOllamaHost(r.Host) {
-			st.mu.RLock()
-			oq := st.ollamaQueue
-			st.mu.RUnlock()
-			if oq != nil {
-				oq.HandleRequest(containerID, w, r)
-				return
-			}
+		// Dispatch local inference requests (LM Studio, Ollama) to their bid queue
+		if _, handle := st.inferenceFor(r.Host); handle != nil {
+			handle(containerID, w, r)
+			return
 		}
 
 		// Check if budget is exceeded before proxying

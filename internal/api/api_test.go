@@ -3,6 +3,8 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1981,5 +1983,100 @@ func TestSegmentContainerNotMember(t *testing.T) {
 
 	if resp.StatusCode != http.StatusForbidden {
 		t.Errorf("status = %d, want 403", resp.StatusCode)
+	}
+}
+
+func TestLMStudioEndpointsNotConfigured(t *testing.T) {
+	ts, _, _, _, _, _ := newTestServer()
+	defer ts.Close()
+	for _, p := range []string{"/lmstudio/queue", "/lmstudio/models"} {
+		resp, err := http.Get(ts.URL + p)
+		if err != nil {
+			t.Fatalf("GET %s: %v", p, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("%s: status = %d, want 404", p, resp.StatusCode)
+		}
+	}
+}
+
+func TestLMStudioConfigLazyInitAndEndpoints(t *testing.T) {
+	ms := testutil.NewMockStore()
+	md := testutil.NewMockDocker()
+	me := testutil.NewMockEnforcement()
+	bus := events.NewBus()
+	px := proxy.NewSpendingTracker(nil)
+
+	srv := NewServer(ms, md, me, px, bus, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	do := func(method, path string, body interface{}) (int, map[string]interface{}) {
+		t.Helper()
+		var rd io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rd = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, rd)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		var out map[string]interface{}
+		json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	code, cfg := do(http.MethodPut, "/config", map[string]interface{}{
+		"lmstudio_url":         "http://host.docker.internal:1234",
+		"lmstudio_models":      []string{"shell4b"},
+		"lmstudio_default_bid": 7,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PUT /config: status %d (%v)", code, cfg)
+	}
+	if cfg["lmstudio_url"] != "http://host.docker.internal:1234" || cfg["lmstudio_enabled"] != true {
+		t.Errorf("config = %v", cfg)
+	}
+	if cfg["ollama_url"] != nil && cfg["ollama_url"] != "" {
+		t.Errorf("ollama must stay unconfigured, ollama_url = %v", cfg["ollama_url"])
+	}
+
+	code, models := do(http.MethodGet, "/lmstudio/models", nil)
+	if code != http.StatusOK || fmt.Sprint(models["models"]) != "[shell4b]" {
+		t.Errorf("GET /lmstudio/models: %d %v", code, models)
+	}
+	if code, _ := do(http.MethodGet, "/lmstudio/queue", nil); code != http.StatusOK {
+		t.Errorf("GET /lmstudio/queue: %d", code)
+	}
+	if code, _ := do(http.MethodGet, "/ollama/queue", nil); code != http.StatusNotFound {
+		t.Errorf("GET /ollama/queue: %d, want 404", code)
+	}
+
+	c, _ := ms.RegisterContainer("abcdef123456789000", "creature")
+	if code, out := do(http.MethodPut, "/containers/"+c.ID+"/lmstudio/bid", map[string]int{"bid": 300}); code != http.StatusOK || out["bid"] != float64(300) {
+		t.Errorf("PUT lmstudio bid: %d %v", code, out)
+	}
+	if code, out := do(http.MethodGet, "/containers/"+c.ID+"/lmstudio/bid", nil); code != http.StatusOK || out["bid"] != float64(300) {
+		t.Errorf("GET lmstudio bid: %d %v", code, out)
+	}
+	if v, _ := ms.GetUsage(c.ID, "lmstudio-bid"); v != 300 {
+		t.Errorf("persisted lmstudio-bid = %d, want 300", v)
+	}
+	if code, out := do(http.MethodDelete, "/containers/"+c.ID+"/lmstudio/queue", nil); code != http.StatusOK || out["cancelled"] != false {
+		t.Errorf("DELETE lmstudio queue: %d %v", code, out)
+	}
+	if code, _ := do(http.MethodGet, "/containers/"+c.ID+"/ollama/bid", nil); code != http.StatusNotFound {
+		t.Errorf("ollama bid without ollama: %d, want 404", code)
+	}
+
+	if code, _ := do(http.MethodPut, "/config", map[string]interface{}{"lmstudio_enabled": false}); code != http.StatusOK {
+		t.Fatalf("disable: %d", code)
+	}
+	if px.GetEnabledHosts()["lmstudio"] {
+		t.Error("lmstudio should be disabled in the proxy")
 	}
 }

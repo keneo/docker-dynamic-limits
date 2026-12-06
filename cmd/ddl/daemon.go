@@ -110,6 +110,12 @@ Environment variables:
   DDL_ENABLE_OPENAI         Enable OpenAI proxy (default: true if key set)
   DDL_ENABLE_ANTHROPIC      Enable Anthropic proxy (default: true if key set)
   DDL_ENABLE_OLLAMA         Enable Ollama proxy (default: true if URL set)
+  DDL_LMSTUDIO_URL          LM Studio server URL (e.g. http://host.docker.internal:1234)
+  DDL_LMSTUDIO_MODELS       Comma-separated allowed LM Studio models
+  DDL_LMSTUDIO_MAX_QUEUE    Max LM Studio queue size (default 50)
+  DDL_LMSTUDIO_TIMEOUT      LM Studio request timeout (default 120s)
+  DDL_LMSTUDIO_DEFAULT_BID  Default LM Studio bid in milli-cents/wall-second (default 0)
+  DDL_ENABLE_LMSTUDIO       Enable LM Studio proxy (default: true if URL set)
 
 Examples:
   ddl daemon start
@@ -214,6 +220,8 @@ func startDaemonContainer(port int) error {
 		"DDL_OLLAMA_URL", "DDL_OLLAMA_MODELS", "DDL_OLLAMA_MAX_QUEUE",
 		"DDL_OLLAMA_TIMEOUT", "DDL_OLLAMA_DEFAULT_BID",
 		"DDL_ENABLE_OPENAI", "DDL_ENABLE_ANTHROPIC", "DDL_ENABLE_OLLAMA",
+		"DDL_LMSTUDIO_URL", "DDL_LMSTUDIO_MODELS", "DDL_LMSTUDIO_MAX_QUEUE",
+		"DDL_LMSTUDIO_TIMEOUT", "DDL_LMSTUDIO_DEFAULT_BID", "DDL_ENABLE_LMSTUDIO",
 	} {
 		if val := os.Getenv(envVar); val != "" {
 			runArgs = append(runArgs, "-e", envVar+"="+val)

@@ -87,7 +87,13 @@ Environment variables:
   DDL_OLLAMA_DEFAULT_BID    Default bid in milli-cents per wall-second (default 0)
   DDL_ENABLE_OPENAI         Enable/disable OpenAI proxy (true/false)
   DDL_ENABLE_ANTHROPIC      Enable/disable Anthropic proxy (true/false)
-  DDL_ENABLE_OLLAMA         Enable/disable Ollama proxy (true/false)`,
+  DDL_ENABLE_OLLAMA         Enable/disable Ollama proxy (true/false)
+  DDL_LMSTUDIO_URL          LM Studio server URL (enables LM Studio inference proxy)
+  DDL_LMSTUDIO_MODELS       Comma-separated allowed LM Studio models
+  DDL_LMSTUDIO_MAX_QUEUE    Max LM Studio queue size (default 50)
+  DDL_LMSTUDIO_TIMEOUT      LM Studio request timeout (default 120s)
+  DDL_LMSTUDIO_DEFAULT_BID  Default LM Studio bid in milli-cents per wall-second (default 0)
+  DDL_ENABLE_LMSTUDIO       Enable/disable LM Studio proxy (true/false)`,
 		PersistentPreRun: func(cmd *cobra.Command, args []string) {
 			// Determine socket path: explicit flag/env > auto-detect > docker exec fallback > TCP
 			if sockPath != "" {
@@ -732,7 +738,8 @@ it paused). The frozen state survives daemon restarts. Freezing an
 already-frozen container that is running again (e.g. after docker
 stop/start) re-pauses it.
 
-Any pending Ollama inference requests for this container are cancelled.
+Any pending Ollama and LM Studio inference requests for this container
+are cancelled.
 
 Examples:
   ddl freeze my-container
