@@ -36,6 +36,8 @@ The daemon supports runtime configuration via `ddl config get` / `ddl config set
 | `ollama-enabled` | bool | yes | Enable/disable Ollama proxy |
 | `anthropic-key` | string | yes | Masked in `config get` |
 | `openai-key` | string | yes | Masked in `config get` |
+| `openrouter-enabled` | bool | yes | Enable/disable OpenRouter proxy |
+| `openrouter-key` | string | yes | Masked; setting it enables OpenRouter unless `openrouter-enabled` was explicitly set false |
 | `ollama-url` | string | yes | Ollama server URL |
 | `ollama-models` | list | yes | Comma-separated in CLI |
 | `ollama-queue-size` | int | yes | |
@@ -55,7 +57,7 @@ API: `GET /config` returns all config (keys masked), `PUT /config` accepts parti
 
 **Config persistence**: `PUT /config` changes are persisted to a JSON file (`config.json` in the same directory as the SQLite database). On daemon startup, persisted config is loaded and overlaid on environment variable defaults. Only explicitly set keys are persisted.
 
-**Disabled providers**: When a provider (Anthropic, OpenAI, Ollama, LM Studio) is disabled via config, requests from containers to that provider are blocked with HTTP 403 `{"error":"provider disabled in ddl proxy"}`. The check happens early in `proxyHandler` via `isDisabledProvider()` before any forwarding.
+**Disabled providers**: When a provider (Anthropic, OpenAI, OpenRouter, Ollama, LM Studio) is disabled via config, requests from containers to that provider are blocked with HTTP 403 `{"error":"provider disabled in ddl proxy"}`. The check happens early in `proxyHandler` via `isDisabledProvider()` before any forwarding.
 
 **Keep-limits-consistent**: When `keep_limits_consistent` is enabled, the API validates that per-container and global limits stay consistent. Rule: for each limit type, `sum(all per-container limits) ≤ global limit`. On per-container `increase`: if sum would exceed global → HTTP 400 with `max_increase`. On per-container `set`: if would exceed → auto-cap to max allowed, HTTP 209 with `applied: "partial"`. On global `decrease` or `set` lower: if new global < sum of per-container limits → HTTP 400 with `min_value`. Cannot be enabled when current limits are already inconsistent. All limit PUT responses include enhanced fields: `old_value`, `operation`, `applied`.
 
@@ -81,10 +83,18 @@ Both local providers use the same bid queue in `internal/ollama` (`ollama.Queue`
 - **queue_timeout / disconnect**: `queue_timeout` only limits the wait for a turn (`entry.started`, set by `popNext` under `Queue.mu`); a started request runs until done or the request timeout. A client disconnect drops a pending entry (never sent, not billed) or aborts the active upstream call via its context (not billed).
 - **Wiring**: `cmd/ddld/main.go` `startInferenceQueue(provider, "OLLAMA"|"LMSTUDIO", ...)` reads `DDL_<PREFIX>_URL/_MODELS/_MAX_QUEUE/_TIMEOUT` and `DDL_ENABLE_<PREFIX>`. In the API, `inferenceProviders` drives config keys (`<name>_url`, `_models`, `_queue_size`, `_timeout`, `_default_bid` (alias of the shared default), `_enabled`), lazy init on first `<name>_url` (`initInference`), routes `/{name}/queue|models|bid` (TCP: bid and `DELETE /{name}/queue` by source IP) and `/containers/{id}/{name}/bid|queue`. Freeze and container removal cancel/remove entries in both queues.
 
+## OpenRouter
+
+Third paid provider (`proxy.OpenRouterHost` = `openrouter.ai`, tracked like `api.anthropic.com`): containers send plain HTTP to `http://openrouter.ai/api/v1/messages` (or `/chat/completions`), the proxy relays to HTTPS and injects `Authorization: Bearer <key>` (OpenRouter also accepts `x-api-key`). Key: `openrouter-key` / `DDL_OPENROUTER_API_KEY`; enable: `openrouter-enabled` / `DDL_ENABLE_OPENROUTER`.
+
+Billing does not use the price table: `trackSpendingWithActivity` charges `usage.cost` (USD credits) × 1e8 micro-cents. A response with tokens but null/missing cost is charged `openRouterFallbackPricing` ($15/$75 per Mtok). Pre-call budget and scope checks are the same as for Anthropic, so it counts toward per-container and host/segment spending limits.
+
+**Streaming (all tracked APIs)**: `text/event-stream` responses are forwarded as they arrive (`copyStream`, flush per read) and billed at the end from the usage in the stream (`parseUsage`: Anthropic `message_start`/`message_delta`, OpenAI final chunk, OpenRouter cost). Before this, streamed Anthropic/OpenAI responses were buffered and not billed. The proxy also drops the client's `Accept-Encoding` on tracked calls so a gzip response cannot hide usage.
+
 ## Proxy Activity
 
 Per-container proxy activity is recorded in an in-memory ring buffer (last 20 entries per container) in `SpendingTracker`. Activity is recorded for:
-- Cloud API calls (Anthropic/OpenAI) — including request/response bodies (truncated to 4KB), model, tokens, cost, duration
+- Cloud API calls (Anthropic/OpenAI/OpenRouter) — including request/response bodies (truncated to 4KB), model, tokens, cost, duration
 - Ollama and LM Studio requests — via `ActivityRecorder` callback from `ollama.Queue.processEntry()` (activity `host` is `ollama` or `lmstudio`)
 - Blocked requests (403 disabled provider, 429 budget exceeded) — with error message
 

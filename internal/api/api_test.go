@@ -2188,3 +2188,45 @@ func TestSharedInferenceBidAPI(t *testing.T) {
 		t.Errorf("default bids after reset: %v / %v", cfg["ollama_default_bid"], cfg["lmstudio_default_bid"])
 	}
 }
+
+func TestOpenRouterConfig(t *testing.T) {
+	px := proxy.NewSpendingTracker(nil)
+	srv := NewServer(testutil.NewMockStore(), testutil.NewMockDocker(), testutil.NewMockEnforcement(), px, events.NewBus(), nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	put := func(body map[string]interface{}) map[string]interface{} {
+		t.Helper()
+		b, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/config", bytes.NewReader(b))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("PUT /config: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT /config: status %d", resp.StatusCode)
+		}
+		var out map[string]interface{}
+		json.NewDecoder(resp.Body).Decode(&out)
+		return out
+	}
+
+	cfg := put(map[string]interface{}{"openrouter_key": "sk-or-x"})
+	if cfg["openrouter_key_set"] != true || cfg["openrouter_enabled"] != true {
+		t.Errorf("after setting key: %v / %v, want key set and enabled", cfg["openrouter_key_set"], cfg["openrouter_enabled"])
+	}
+	if _, leaked := cfg["openrouter_key"]; leaked {
+		t.Error("config response must not contain the key")
+	}
+
+	cfg = put(map[string]interface{}{"openrouter_enabled": false})
+	if cfg["openrouter_enabled"] != false {
+		t.Error("openrouter_enabled=false not applied")
+	}
+	// Rotating the key keeps an explicit disable.
+	cfg = put(map[string]interface{}{"openrouter_key": "sk-or-y"})
+	if cfg["openrouter_enabled"] != false {
+		t.Error("setting a key must not re-enable an explicitly disabled provider")
+	}
+}

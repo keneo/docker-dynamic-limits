@@ -22,25 +22,27 @@ type configKeyInfo struct {
 }
 
 var configKeys = map[string]configKeyInfo{
-	"anthropic-enabled": {jsonKey: "anthropic_enabled", keyType: "bool"},
-	"openai-enabled":    {jsonKey: "openai_enabled", keyType: "bool"},
-	"ollama-enabled":    {jsonKey: "ollama_enabled", keyType: "bool"},
-	"anthropic-key":     {jsonKey: "anthropic_key", keyType: "string"},
-	"openai-key":        {jsonKey: "openai_key", keyType: "string"},
-	"ollama-url":        {jsonKey: "ollama_url", keyType: "string"},
-	"ollama-models":     {jsonKey: "ollama_models", keyType: "stringlist"},
-	"ollama-queue-size": {jsonKey: "ollama_queue_size", keyType: "int"},
-	"ollama-timeout":    {jsonKey: "ollama_timeout", keyType: "duration"},
-	"ollama-default-bid":      {jsonKey: "ollama_default_bid", keyType: "int"},
-	"lmstudio-enabled":        {jsonKey: "lmstudio_enabled", keyType: "bool"},
-	"lmstudio-url":            {jsonKey: "lmstudio_url", keyType: "string"},
-	"lmstudio-models":         {jsonKey: "lmstudio_models", keyType: "stringlist"},
-	"lmstudio-queue-size":     {jsonKey: "lmstudio_queue_size", keyType: "int"},
-	"lmstudio-timeout":        {jsonKey: "lmstudio_timeout", keyType: "duration"},
-	"lmstudio-default-bid":    {jsonKey: "lmstudio_default_bid", keyType: "int"},
-	"inference-default-bid":   {jsonKey: "inference_default_bid", keyType: "int"},
-	"error-webhooks":          {jsonKey: "error_webhooks", keyType: "stringlist"},
-	"keep-limits-consistent":  {jsonKey: "keep_limits_consistent", keyType: "bool"},
+	"anthropic-enabled":      {jsonKey: "anthropic_enabled", keyType: "bool"},
+	"openai-enabled":         {jsonKey: "openai_enabled", keyType: "bool"},
+	"ollama-enabled":         {jsonKey: "ollama_enabled", keyType: "bool"},
+	"anthropic-key":          {jsonKey: "anthropic_key", keyType: "string"},
+	"openrouter-enabled":     {jsonKey: "openrouter_enabled", keyType: "bool"},
+	"openrouter-key":         {jsonKey: "openrouter_key", keyType: "string"},
+	"openai-key":             {jsonKey: "openai_key", keyType: "string"},
+	"ollama-url":             {jsonKey: "ollama_url", keyType: "string"},
+	"ollama-models":          {jsonKey: "ollama_models", keyType: "stringlist"},
+	"ollama-queue-size":      {jsonKey: "ollama_queue_size", keyType: "int"},
+	"ollama-timeout":         {jsonKey: "ollama_timeout", keyType: "duration"},
+	"ollama-default-bid":     {jsonKey: "ollama_default_bid", keyType: "int"},
+	"lmstudio-enabled":       {jsonKey: "lmstudio_enabled", keyType: "bool"},
+	"lmstudio-url":           {jsonKey: "lmstudio_url", keyType: "string"},
+	"lmstudio-models":        {jsonKey: "lmstudio_models", keyType: "stringlist"},
+	"lmstudio-queue-size":    {jsonKey: "lmstudio_queue_size", keyType: "int"},
+	"lmstudio-timeout":       {jsonKey: "lmstudio_timeout", keyType: "duration"},
+	"lmstudio-default-bid":   {jsonKey: "lmstudio_default_bid", keyType: "int"},
+	"inference-default-bid":  {jsonKey: "inference_default_bid", keyType: "int"},
+	"error-webhooks":         {jsonKey: "error_webhooks", keyType: "stringlist"},
+	"keep-limits-consistent": {jsonKey: "keep_limits_consistent", keyType: "bool"},
 }
 
 // configDisplayOrder defines the order keys are displayed in "config get".
@@ -48,8 +50,10 @@ var configDisplayOrder = []string{
 	"anthropic-enabled",
 	"openai-enabled",
 	"ollama-enabled",
+	"openrouter-enabled",
 	"anthropic-key",
 	"openai-key",
+	"openrouter-key",
 	"ollama-url",
 	"ollama-models",
 	"ollama-queue-size",
@@ -79,6 +83,7 @@ Subcommands:
 Examples:
   ddl config get
   ddl config set anthropic-key sk-ant-xxx
+  ddl config set openrouter-key sk-or-xxx
   ddl config set ollama-models "llama3.2:3b,qwen3:8b"
   ddl config set ollama-queue-size 100
   ddl config set lmstudio-url http://host.docker.internal:1234
@@ -128,7 +133,10 @@ Keys:
   anthropic-enabled    bool     Enable/disable Anthropic proxy
   openai-enabled       bool     Enable/disable OpenAI proxy
   ollama-enabled       bool     Enable/disable Ollama proxy
+  openrouter-enabled   bool     Enable/disable OpenRouter proxy
   anthropic-key        string   Anthropic API key
+  openrouter-key       string   OpenRouter API key (setting it also enables OpenRouter
+                                unless openrouter-enabled was set to false)
   openai-key           string   OpenAI API key
   ollama-url           string   Ollama server URL
   ollama-models        list     Comma-separated model allowlist
@@ -248,6 +256,12 @@ func formatConfigValue(key string, info configKeyInfo, resp map[string]interface
 	}
 	if key == "openai-key" {
 		if set, ok := resp["openai_key_set"].(bool); ok && set {
+			return "****"
+		}
+		return "(not set)"
+	}
+	if key == "openrouter-key" {
+		if set, ok := resp["openrouter_key_set"].(bool); ok && set {
 			return "****"
 		}
 		return "(not set)"

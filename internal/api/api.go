@@ -1183,6 +1183,8 @@ func (s *Server) buildConfigResponse() map[string]interface{} {
 		result["lmstudio_enabled"] = enabled["lmstudio"]
 		result["anthropic_key_set"] = st.HasAPIKey("api.anthropic.com")
 		result["openai_key_set"] = st.HasAPIKey("api.openai.com")
+		result["openrouter_enabled"] = enabled[proxy.OpenRouterHost]
+		result["openrouter_key_set"] = st.HasAPIKey(proxy.OpenRouterHost)
 	}
 
 	for _, name := range inferenceProviders {
@@ -1240,6 +1242,25 @@ func (s *Server) applyConfig(st *proxy.SpendingTracker, req map[string]interface
 				return fmt.Errorf("openai_enabled: expected bool")
 			}
 			st.EnableHost("api.openai.com", b)
+		case "openrouter_enabled":
+			b, ok := val.(bool)
+			if !ok {
+				return fmt.Errorf("openrouter_enabled: expected bool")
+			}
+			st.EnableHost(proxy.OpenRouterHost, b)
+		case "openrouter_key":
+			keyVal, ok := val.(string)
+			if !ok {
+				return fmt.Errorf("openrouter_key: expected string")
+			}
+			st.SetAPIKey(proxy.OpenRouterHost, keyVal)
+			// Setting a key enables OpenRouter unless it was explicitly
+			// disabled (or is being set in the same request).
+			if _, explicit := req["openrouter_enabled"]; !explicit && keyVal != "" {
+				if _, known := st.GetEnabledHosts()[proxy.OpenRouterHost]; !known {
+					st.EnableHost(proxy.OpenRouterHost, true)
+				}
+			}
 		case "ollama_enabled", "lmstudio_enabled":
 			b, ok := val.(bool)
 			if !ok {

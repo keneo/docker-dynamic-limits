@@ -444,8 +444,8 @@ The proxy:
 1. Receives HTTP requests from the container and identifies it by source IP
 2. Upgrades the connection to HTTPS for the real API
 3. Strips any auth headers the container sent and injects the daemon-configured API key
-4. Forwards the request and reads the response to extract token usage
-5. Calculates costs using built-in model pricing and accumulates spending
+4. Forwards the request and reads the response to extract token usage (also from streamed `text/event-stream` responses, which are passed through as they arrive and billed when the stream ends)
+5. Calculates costs using built-in model pricing (OpenRouter: the cost it reports) and accumulates spending
 6. Returns HTTP 429 `{"error":"spending budget exceeded"}` once the budget is hit
 
 This means containers never see the real API key and cannot bypass the spending limit.
@@ -456,8 +456,13 @@ This means containers never see the real API key and cannot bypass the spending 
 |---|---|---|---|
 | Anthropic | `api.anthropic.com` | `x-api-key` | claude-3-opus, claude-3-sonnet, claude-3-haiku, claude-haiku-4-5 |
 | OpenAI | `api.openai.com` | `Authorization: Bearer` | gpt-4, gpt-4-turbo, gpt-4o, gpt-4o-mini, gpt-3.5-turbo |
+| OpenRouter | `openrouter.ai` | `Authorization: Bearer` | none needed: billed by the cost OpenRouter reports |
 
 Unknown models are charged at a conservative default rate. Custom pricing can be loaded via `LoadPrices()`.
+
+**OpenRouter** is billed from the `usage.cost` field of each response (USD credits; `cost × 100000` milli-cents), so any OpenRouter model id works (e.g. `anthropic/claude-haiku-4.5`, `qwen/qwen3-32b`). Containers send plain HTTP to `http://openrouter.ai/api/v1/messages` (Anthropic Messages format) or `http://openrouter.ai/api/v1/chat/completions` (OpenAI format) through the proxy. When streaming, the cost is read from the stream (`message_delta` / the final usage chunk). If a response carries tokens but no cost (`null` or missing), it is charged a conservative estimate of $15 / $75 per million input / output tokens. A streamed request the client abandons before the final usage event is charged the estimate for the tokens seen so far.
+
+The proxy asks upstream APIs for uncompressed responses (it drops the client's `Accept-Encoding` and lets Go negotiate and decode gzip), so compressed responses are billed too.
 
 ### Setup
 
@@ -472,9 +477,12 @@ DDL_OPENAI_API_KEY=sk-... ddl daemon start --build
 
 # Both
 DDL_ANTHROPIC_API_KEY=sk-ant-... DDL_OPENAI_API_KEY=sk-... ddl daemon start --build
+
+# OpenRouter
+DDL_OPENROUTER_API_KEY=sk-or-... ddl daemon start --build
 ```
 
-The keys are forwarded into the daemon container automatically.
+The keys are forwarded into the daemon container automatically. Keys can also be set at runtime, without a restart: `ddl config set anthropic-key ...`, `openai-key`, `openrouter-key` (setting the OpenRouter key also enables OpenRouter unless `openrouter-enabled` was explicitly set to `false`). Runtime keys are persisted in `config.json` on the data volume.
 
 ### Using from a container
 
@@ -539,16 +547,17 @@ When a provider is disabled (via `ddl config set <provider>-enabled false`), req
 
 ### Non-API traffic
 
-Requests to non-tracked hosts (anything other than `api.openai.com` and `api.anthropic.com`) pass through the proxy unmodified and are never blocked by the spending budget. Only LLM API calls count toward spending.
+Requests to non-tracked hosts (anything other than `api.openai.com`, `api.anthropic.com` and `openrouter.ai`) pass through the proxy unmodified and are never blocked by the spending budget. Only LLM API calls count toward spending.
 
 ### Provider enable/disable
 
-Each proxy target (OpenAI, Anthropic, Ollama, LM Studio) can be enabled or disabled at startup via env vars and at runtime via the API:
+Each proxy target (OpenAI, Anthropic, OpenRouter, Ollama, LM Studio) can be enabled or disabled at startup via env vars and at runtime via the API:
 
 **Startup env vars:**
 ```
 DDL_ENABLE_OPENAI=true        # Default: true if DDL_OPENAI_API_KEY set
 DDL_ENABLE_ANTHROPIC=true     # Default: true if DDL_ANTHROPIC_API_KEY set
+DDL_ENABLE_OPENROUTER=true    # Default: true if DDL_OPENROUTER_API_KEY set
 DDL_ENABLE_OLLAMA=true        # Default: true if DDL_OLLAMA_URL set
 DDL_ENABLE_LMSTUDIO=true      # Default: true if DDL_LMSTUDIO_URL set
 ```

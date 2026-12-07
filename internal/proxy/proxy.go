@@ -601,6 +601,12 @@ func (st *SpendingTracker) proxyHandler(containerID string) http.Handler {
 		}
 		outReq.Header = r.Header.Clone()
 		outReq.ContentLength = r.ContentLength
+		if isAPICall {
+			// Usage is read from the response body, so it must not come back
+			// compressed: without a client-set Accept-Encoding the transport
+			// negotiates gzip itself and decompresses transparently.
+			outReq.Header.Del("Accept-Encoding")
+		}
 
 		// When relaying with API keys, strip container-provided auth and inject ours
 		if isAPICall && apiKey != "" {
@@ -613,7 +619,7 @@ func (st *SpendingTracker) proxyHandler(containerID string) http.Handler {
 				if outReq.Header.Get("anthropic-version") == "" {
 					outReq.Header.Set("anthropic-version", "2023-06-01")
 				}
-			case "api.openai.com":
+			case "api.openai.com", OpenRouterHost:
 				outReq.Header.Set("Authorization", "Bearer "+apiKey)
 			}
 		}
@@ -631,6 +637,24 @@ func (st *SpendingTracker) proxyHandler(containerID string) http.Handler {
 		defer resp.Body.Close()
 		durationMs := time.Since(start).Milliseconds()
 
+		// Streamed responses (server-sent events) of tracked APIs are passed
+		// through as they arrive and billed from the usage in the stream once
+		// it ends.
+		if isAPICall && resp.StatusCode < 400 && isEventStream(resp.Header.Get("Content-Type")) {
+			for k, vv := range resp.Header {
+				for _, v := range vv {
+					w.Header().Add(k, v)
+				}
+			}
+			w.Header().Del("Content-Length")
+			w.WriteHeader(resp.StatusCode)
+			body := copyStream(w, resp.Body)
+			durationMs := time.Since(start).Milliseconds()
+			act := st.trackSpendingWithActivity(containerID, r.Host, r.URL.Path, r.Method, reqBody, body, resp.Header.Get("Content-Type"), resp.StatusCode, durationMs)
+			st.RecordActivity(containerID, act)
+			return
+		}
+
 		// If it's a tracked API, read the body to extract usage
 		var body []byte
 		if isAPICall {
@@ -639,7 +663,7 @@ func (st *SpendingTracker) proxyHandler(containerID string) http.Handler {
 				http.Error(w, err.Error(), http.StatusBadGateway)
 				return
 			}
-			act := st.trackSpendingWithActivity(containerID, r.Host, r.URL.Path, r.Method, reqBody, body, resp.StatusCode, durationMs)
+			act := st.trackSpendingWithActivity(containerID, r.Host, r.URL.Path, r.Method, reqBody, body, resp.Header.Get("Content-Type"), resp.StatusCode, durationMs)
 			st.RecordActivity(containerID, act)
 
 			// Detect upstream errors and fire callback (deduplicated)
@@ -664,11 +688,46 @@ func (st *SpendingTracker) proxyHandler(containerID string) http.Handler {
 	})
 }
 
+func isEventStream(contentType string) bool {
+	return strings.HasPrefix(strings.ToLower(contentType), "text/event-stream")
+}
+
+// maxStreamCapture bounds how much of a streamed response is kept for usage
+// parsing; the rest is still forwarded to the client.
+const maxStreamCapture = 16 << 20
+
+// copyStream forwards a streamed response to the client, flushing after each
+// read, and returns what was forwarded (up to maxStreamCapture). It stops
+// when the upstream ends or the client goes away.
+func copyStream(w http.ResponseWriter, src io.Reader) []byte {
+	flusher, _ := w.(http.Flusher)
+	var captured bytes.Buffer
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			if captured.Len()+n <= maxStreamCapture {
+				captured.Write(buf[:n])
+			}
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return captured.Bytes()
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if err != nil {
+			return captured.Bytes()
+		}
+	}
+}
+
 // IsTrackedAPIHost returns true if the host is a tracked API endpoint.
 func IsTrackedAPIHost(host string) bool {
 	tracked := []string{
 		"api.openai.com",
 		"api.anthropic.com",
+		OpenRouterHost,
 	}
 	for _, h := range tracked {
 		if strings.Contains(host, h) {
@@ -692,23 +751,16 @@ func (st *SpendingTracker) isTrackedAPI(host string) bool {
 	return st.enabledHosts[h]
 }
 
-// apiUsage is the common usage structure in API responses.
-type apiUsage struct {
-	Usage struct {
-		PromptTokens     int64 `json:"prompt_tokens"`
-		CompletionTokens int64 `json:"completion_tokens"`
-		InputTokens      int64 `json:"input_tokens"`
-		OutputTokens     int64 `json:"output_tokens"`
-	} `json:"usage"`
-	Model string `json:"model"`
-}
-
 // trackSpending is a convenience wrapper for tests that don't need activity data.
 func (st *SpendingTracker) trackSpending(containerID string, host string, respBody []byte) {
-	st.trackSpendingWithActivity(containerID, host, "", "", nil, respBody, 0, 0)
+	st.trackSpendingWithActivity(containerID, host, "", "", nil, respBody, "application/json", 0, 0)
 }
 
-func (st *SpendingTracker) trackSpendingWithActivity(containerID string, host string, path string, method string, reqBody []byte, respBody []byte, statusCode int, durationMs int64) ProxyActivity {
+// trackSpendingWithActivity charges a tracked API response to the container
+// and returns its activity record. Anthropic and OpenAI are priced from the
+// model price table and token counts; OpenRouter from the cost it reports
+// (usage.cost in USD), or a conservative token estimate when that is missing.
+func (st *SpendingTracker) trackSpendingWithActivity(containerID string, host string, path string, method string, reqBody []byte, respBody []byte, contentType string, statusCode int, durationMs int64) ProxyActivity {
 	act := ProxyActivity{
 		Timestamp:    time.Now(),
 		Host:         stripPort(host),
@@ -720,31 +772,43 @@ func (st *SpendingTracker) trackSpendingWithActivity(containerID string, host st
 		DurationMs:   durationMs,
 	}
 
-	var resp apiUsage
-	if err := json.Unmarshal(respBody, &resp); err != nil {
-		return act
-	}
-
-	inputTokens := resp.Usage.PromptTokens + resp.Usage.InputTokens
-	outputTokens := resp.Usage.CompletionTokens + resp.Usage.OutputTokens
-	act.Model = resp.Model
-	act.InputTokens = inputTokens
-	act.OutputTokens = outputTokens
-
-	if inputTokens == 0 && outputTokens == 0 {
-		return act
-	}
-
-	// Find pricing for this model
-	modelName := normalizeModelName(resp.Model)
-	st.mu.RLock()
-	pricing, ok := st.prices[modelName]
-	st.mu.RUnlock()
+	u, ok := parseUsage(respBody, contentType)
 	if !ok {
-		pricing = ModelPricing{InputPerToken: 1000, OutputPerToken: 3000}
+		return act
 	}
+	act.Model = u.Model
+	act.InputTokens = u.InputTokens
+	act.OutputTokens = u.OutputTokens
 
-	costMicroCents := CalculateSpendingMicroCents(inputTokens, outputTokens, pricing)
+	var costMicroCents int64
+	how := ""
+	if stripPort(host) == OpenRouterHost {
+		switch {
+		case u.CostUSD != nil:
+			costMicroCents = usdToMicroCents(*u.CostUSD)
+			how = fmt.Sprintf("reported cost $%.6f", *u.CostUSD)
+		case u.InputTokens > 0 || u.OutputTokens > 0:
+			costMicroCents = CalculateSpendingMicroCents(u.InputTokens, u.OutputTokens, openRouterFallbackPricing)
+			how = "no cost reported, conservative estimate"
+		}
+	} else {
+		if u.InputTokens == 0 && u.OutputTokens == 0 {
+			return act
+		}
+		// Find pricing for this model
+		modelName := normalizeModelName(u.Model)
+		st.mu.RLock()
+		pricing, found := st.prices[modelName]
+		st.mu.RUnlock()
+		if !found {
+			pricing = ModelPricing{InputPerToken: 1000, OutputPerToken: 3000}
+		}
+		costMicroCents = CalculateSpendingMicroCents(u.InputTokens, u.OutputTokens, pricing)
+		how = "price table"
+	}
+	if costMicroCents == 0 {
+		return act
+	}
 	act.CostMicro = costMicroCents
 
 	st.mu.Lock()
@@ -756,8 +820,8 @@ func (st *SpendingTracker) trackSpendingWithActivity(containerID string, host st
 		st.onSpendingUpdate(containerID, newTotal/1_000)
 	}
 
-	log.Printf("[proxy] container %s: %d input + %d output tokens (%s) = %d micro-cents (total: %d milli-cents)",
-		containerID, inputTokens, outputTokens, resp.Model, costMicroCents, newTotal/1_000)
+	log.Printf("[proxy] container %s: %d input + %d output tokens (%s, %s) = %d micro-cents (total: %d milli-cents)",
+		containerID, u.InputTokens, u.OutputTokens, u.Model, how, costMicroCents, newTotal/1_000)
 
 	return act
 }

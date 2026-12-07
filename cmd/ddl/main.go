@@ -88,6 +88,8 @@ Environment variables:
   DDL_OLLAMA_DEFAULT_BID    Legacy default bid (used if DDL_INFERENCE_DEFAULT_BID unset; highest wins)
   DDL_ENABLE_OPENAI         Enable/disable OpenAI proxy (true/false)
   DDL_ENABLE_ANTHROPIC      Enable/disable Anthropic proxy (true/false)
+  DDL_OPENROUTER_API_KEY    OpenRouter API key for spending proxy relay (billed by reported cost)
+  DDL_ENABLE_OPENROUTER     Enable/disable OpenRouter proxy (true/false)
   DDL_ENABLE_OLLAMA         Enable/disable Ollama proxy (true/false)
   DDL_LMSTUDIO_URL          LM Studio server URL (enables LM Studio inference proxy)
   DDL_LMSTUDIO_MODELS       Comma-separated allowed LM Studio models

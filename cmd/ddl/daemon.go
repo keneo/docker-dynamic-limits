@@ -110,6 +110,8 @@ Environment variables:
   DDL_OLLAMA_DEFAULT_BID    Legacy default bid (used if DDL_INFERENCE_DEFAULT_BID unset; highest wins)
   DDL_ENABLE_OPENAI         Enable OpenAI proxy (default: true if key set)
   DDL_ENABLE_ANTHROPIC      Enable Anthropic proxy (default: true if key set)
+  DDL_OPENROUTER_API_KEY    OpenRouter API key for spending proxy (billed by reported cost)
+  DDL_ENABLE_OPENROUTER     Enable OpenRouter proxy (default: true if key set)
   DDL_ENABLE_OLLAMA         Enable Ollama proxy (default: true if URL set)
   DDL_LMSTUDIO_URL          LM Studio server URL (e.g. http://host.docker.internal:1234)
   DDL_LMSTUDIO_MODELS       Comma-separated allowed LM Studio models
@@ -217,7 +219,7 @@ func startDaemonContainer(port int) error {
 
 	// Forward env vars to daemon container
 	for _, envVar := range []string{
-		"DDL_ANTHROPIC_API_KEY", "DDL_OPENAI_API_KEY",
+		"DDL_ANTHROPIC_API_KEY", "DDL_OPENAI_API_KEY", "DDL_OPENROUTER_API_KEY", "DDL_ENABLE_OPENROUTER",
 		"DDL_OLLAMA_URL", "DDL_OLLAMA_MODELS", "DDL_OLLAMA_MAX_QUEUE",
 		"DDL_OLLAMA_TIMEOUT", "DDL_OLLAMA_DEFAULT_BID",
 		"DDL_ENABLE_OPENAI", "DDL_ENABLE_ANTHROPIC", "DDL_ENABLE_OLLAMA",

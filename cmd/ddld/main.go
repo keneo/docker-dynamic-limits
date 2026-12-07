@@ -81,6 +81,10 @@ func main() {
 		apiKeys["api.openai.com"] = key
 		log.Println("OpenAI API key configured for HTTP relay")
 	}
+	if key := os.Getenv("DDL_OPENROUTER_API_KEY"); key != "" {
+		apiKeys[proxy.OpenRouterHost] = key
+		log.Println("OpenRouter API key configured for HTTP relay")
+	}
 	if len(apiKeys) > 0 {
 		px.SetAPIKeys(apiKeys)
 	}
@@ -106,6 +110,9 @@ func main() {
 	}
 	if envBoolOr("DDL_ENABLE_ANTHROPIC", os.Getenv("DDL_ANTHROPIC_API_KEY") != "") {
 		enabledHosts["api.anthropic.com"] = true
+	}
+	if envBoolOr("DDL_ENABLE_OPENROUTER", os.Getenv("DDL_OPENROUTER_API_KEY") != "") {
+		enabledHosts[proxy.OpenRouterHost] = true
 	}
 	px.SetEnabledHosts(enabledHosts)
 
