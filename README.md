@@ -600,7 +600,8 @@ Containers use the same shared HTTP proxy as OpenAI/Anthropic (port 7180, contai
 |---|---|---|
 | `DDL_OLLAMA_URL` | Ollama server URL (e.g. `http://192.168.1.100:11434`) | — (disabled) |
 | `DDL_OLLAMA_MODELS` | Comma-separated allowed model names | — (all allowed) |
-| `DDL_OLLAMA_MAX_QUEUE` | Maximum queue size | `50` |
+| `DDL_INFERENCE_MAX_QUEUE` | Maximum pending requests in the queue shared with LM Studio | `50` |
+| `DDL_OLLAMA_MAX_QUEUE` | Legacy queue size, used when `DDL_INFERENCE_MAX_QUEUE` is unset (the higher of it and `DDL_LMSTUDIO_MAX_QUEUE` wins) | — |
 | `DDL_OLLAMA_TIMEOUT` | Request timeout for Ollama HTTP call | `120s` |
 | `DDL_INFERENCE_DEFAULT_BID` | Default bid in milli-cents per wall-second, shared with LM Studio | `0` |
 | `DDL_OLLAMA_DEFAULT_BID` | Legacy default bid, used when `DDL_INFERENCE_DEFAULT_BID` is unset (the higher of it and `DDL_LMSTUDIO_DEFAULT_BID` wins) | `0` |
@@ -647,7 +648,8 @@ Wall-clock time includes model loading, VRAM allocation, prompt eval, and genera
 ### Queue semantics
 
 - **Priority**: Higher bid is served first. Equal bids are FIFO.
-- **One per container**: Each container can have at most one pending/active request at a time.
+- **One per container**: Each container can have at most one pending/active request at a time, across Ollama and LM Studio (HTTP 409 otherwise).
+- **Shared with LM Studio**: Ollama and LM Studio requests wait in one queue and only one of them runs at a time (see [Shared inference queue and bid](#shared-inference-queue-and-bid)).
 - **Queue timeout**: Requests can include `"queue_timeout": <seconds>` in the body. If the request doesn't start within that time, it returns HTTP 408. Once a request has started, `queue_timeout` no longer applies; the upstream call is limited by `DDL_OLLAMA_TIMEOUT` / `ollama-timeout` (HTTP 502 when exceeded, not billed).
 - **Client disconnect**: if the client goes away (e.g. `curl --max-time`) while the request is waiting, it is removed from the queue and never sent upstream. If it is already running, the upstream call is aborted (LM Studio stops generating) and nothing is billed. Either way an `*_cancel` event with reason `cancelled` is emitted.
 - **Streaming disabled**: All requests are forced to `"stream": false` for queue fairness.
@@ -659,11 +661,11 @@ Wall-clock time includes model loading, VRAM allocation, prompt eval, and genera
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/ollama/queue` | View queue state (active + pending entries) |
+| `GET` | `/ollama/queue` | View the shared queue (active + pending entries of both providers) |
 | `GET` | `/ollama/models` | List allowed models |
 | `PUT` | `/containers/{id}/ollama/bid` | Set the container's shared inference bid `{"bid": 150}` |
 | `GET` | `/containers/{id}/ollama/bid` | Get the container's shared inference bid |
-| `DELETE` | `/containers/{id}/ollama/queue` | Cancel pending request for container |
+| `DELETE` | `/containers/{id}/ollama/queue` | Cancel the container's pending Ollama request |
 | `GET` | `/providers` | List provider enable states |
 | `PUT` | `/providers` | Toggle providers `{"ollama": true}` |
 
@@ -671,15 +673,15 @@ Wall-clock time includes model loading, VRAM allocation, prompt eval, and genera
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/ollama/queue` | View queue state |
+| `GET` | `/ollama/queue` | View the shared queue |
 | `GET` | `/ollama/models` | List allowed models |
 | `PUT` | `/ollama/bid` | Set own shared inference bid (identified by source IP) |
 | `GET` | `/ollama/bid` | Get own shared inference bid |
-| `DELETE` | `/ollama/queue` | Cancel own pending request (identified by source IP) |
+| `DELETE` | `/ollama/queue` | Cancel own pending Ollama request (identified by source IP) |
 
 ## LM Studio inference proxy
 
-LM Studio (including models shared over LM Link) is a second local inference provider with the same bid queue and wall-clock billing as Ollama. It has its own queue, configuration, API and events; Ollama keeps working alongside it. LM Studio has no Ollama API, so containers use its Anthropic-compatible (`/v1/messages`) or OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`) endpoints.
+LM Studio (including models shared over LM Link) is a second local inference provider with wall-clock billing like Ollama. It shares Ollama's bid queue (one GPU) and has its own configuration, API and events; Ollama keeps working alongside it. LM Studio has no Ollama API, so containers use its Anthropic-compatible (`/v1/messages`) or OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`) endpoints.
 
 ```bash
 # From inside a container: Anthropic Messages API through the shared proxy
@@ -691,15 +693,14 @@ curl -x http://ddl-daemon:7180 http://host.docker.internal:1234/v1/messages \
 - **Routing**: requests whose host matches `DDL_LMSTUDIO_URL` go to the LM Studio queue. Matching includes the port when both the URL and the request have one, so Ollama and LM Studio can run on the same host (e.g. `:11434` and `:1234`).
 - **Paths**: only `POST /v1/messages`, `/v1/chat/completions` and `/v1/completions`; other paths return 404, other methods 405.
 - **Headers**: `Accept`, `Anthropic-Version` and `Anthropic-Beta` are forwarded; no API key is injected and credentials sent by the container are not forwarded. No token pricing: `cost = wall_seconds × bid`, as for Ollama.
-- **Queue**: same semantics as Ollama (bid priority, FIFO ties, one request per container, `queue_timeout` stripped, `stream` forced to `false`, 402 when the spending budget is used up, 400 for a model outside `DDL_LMSTUDIO_MODELS`). Freeze and container removal cancel pending requests.
+- **Queue**: the queue shared with Ollama (bid priority, FIFO ties, one request per container across both providers, `queue_timeout` stripped, `stream` forced to `false`, 402 when the spending budget is used up, 400 for a model outside `DDL_LMSTUDIO_MODELS`). Freeze and container removal cancel pending requests.
 - **Token usage** (Anthropic `usage.input_tokens/output_tokens`, OpenAI `usage.prompt_tokens/completion_tokens`) is reported in `lmstudio_dequeue` events and proxy activity, for information only.
-- **Separate queues**: Ollama and LM Studio each run one request at a time, but the two queues are independent, so one Ollama and one LM Studio request can run at the same time.
 
 | Variable | Config key | Description | Default |
 |---|---|---|---|
 | `DDL_LMSTUDIO_URL` | `lmstudio-url` | LM Studio server URL (e.g. `http://host.docker.internal:1234`) | — (disabled) |
 | `DDL_LMSTUDIO_MODELS` | `lmstudio-models` | Comma-separated allowed model names | — (all allowed) |
-| `DDL_LMSTUDIO_MAX_QUEUE` | `lmstudio-queue-size` | Maximum queue size | `50` |
+| `DDL_LMSTUDIO_MAX_QUEUE` | `lmstudio-queue-size` | Alias of the shared queue size (see below) | `50` |
 | `DDL_LMSTUDIO_TIMEOUT` | `lmstudio-timeout` | Request timeout for the LM Studio HTTP call | `120s` |
 | `DDL_LMSTUDIO_DEFAULT_BID` | `lmstudio-default-bid` | Alias of the shared default bid (see below) | `0` |
 | `DDL_ENABLE_LMSTUDIO` | `lmstudio-enabled` | Enable/disable the LM Studio proxy | `true` if URL set |
@@ -710,22 +711,37 @@ API (the same shapes as the Ollama endpoints):
 
 | Method | Endpoint | API | Description |
 |---|---|---|---|
-| `GET` | `/lmstudio/queue` | both | View queue state |
+| `GET` | `/lmstudio/queue` | both | View the shared queue |
 | `GET` | `/lmstudio/models` | both | List allowed models |
 | `PUT`/`GET` | `/lmstudio/bid` | TCP | Set/get own shared inference bid (identified by source IP) |
-| `DELETE` | `/lmstudio/queue` | TCP | Cancel own pending request (identified by source IP) |
+| `DELETE` | `/lmstudio/queue` | TCP | Cancel own pending LM Studio request (identified by source IP) |
 | `PUT`/`GET` | `/containers/{id}/lmstudio/bid` | unix socket | Set/get a container's shared inference bid |
-| `DELETE` | `/containers/{id}/lmstudio/queue` | unix socket | Cancel a container's pending request |
+| `DELETE` | `/containers/{id}/lmstudio/queue` | unix socket | Cancel a container's pending LM Studio request |
 
 Events: `lmstudio_enqueue`, `lmstudio_dequeue`, `lmstudio_cancel`, `lmstudio_bid_change` (same payloads as the `ollama_*` events).
 
-## Shared inference bid
+## Shared inference queue and bid
 
-A container has **one standing bid** used by both the Ollama and the LM Studio queue, and there is one default bid for containers without a bid (default `0`, i.e. free inference).
+Ollama and LM Studio compute on the same GPU, so they share **one bid queue**:
+
+- Only one request of either provider runs at a time. Pending requests are ordered by bid (FIFO for equal bids), whichever provider they are for.
+- A container may have only one pending or active request across both providers; a second one gets HTTP 409.
+- `GET /inference/queue`, `/ollama/queue` and `/lmstudio/queue` all return the whole queue; each entry has a `provider` field (`ollama` or `lmstudio`):
+
+  ```json
+  {"active": {"container_id": "…", "provider": "lmstudio", "model": "shell4b", "bid": 150, "enqueued_at": "…"},
+   "pending": [{"container_id": "…", "provider": "ollama", "model": "qwen3:8b", "bid": 20, "enqueued_at": "…"}],
+   "size": 1}
+  ```
+- `DELETE /inference/queue` (TCP, by source IP) and `DELETE /containers/{id}/inference/queue` (unix socket) cancel the container's pending request whichever provider it is for; the `/ollama/...` and `/lmstudio/...` forms cancel only a request made through that provider.
+- Queue size: config key `inference-queue-size` (env `DDL_INFERENCE_MAX_QUEUE`, default 50). `ollama-queue-size` and `lmstudio-queue-size` are aliases. At startup without `DDL_INFERENCE_MAX_QUEUE`, the higher of `DDL_OLLAMA_MAX_QUEUE` and `DDL_LMSTUDIO_MAX_QUEUE` is used.
+- Request timeouts (`ollama-timeout`, `lmstudio-timeout`), URLs, model lists and events stay per provider.
+
+A container has **one standing bid** used for both providers, and there is one default bid for containers without a bid (default `0`, i.e. free inference).
 
 - `/inference/bid` (TCP, by source IP) and `/containers/{id}/inference/bid` (unix socket) set and get it. `/ollama/bid`, `/lmstudio/bid` and their `/containers/{id}/...` forms read and write the same value; they return 404 while their provider is not configured, `/inference/bid` always works.
 - Default bid: config key `inference-default-bid` (env `DDL_INFERENCE_DEFAULT_BID`). `ollama-default-bid` and `lmstudio-default-bid` are aliases that set the same value. At startup without `DDL_INFERENCE_DEFAULT_BID`, the higher of `DDL_OLLAMA_DEFAULT_BID` and `DDL_LMSTUDIO_DEFAULT_BID` is used.
-- Setting a bid re-prioritises the container's pending requests in both queues and emits `ollama_bid_change` and/or `lmstudio_bid_change` (one per configured provider).
+- Setting a bid re-prioritises the container's pending request and emits `ollama_bid_change` and/or `lmstudio_bid_change` (one per configured provider).
 - Persistence: the bid is stored as usage `inference-bid` (and mirrored to the legacy `ollama-bid` / `lmstudio-bid`). A container that only has legacy values gets the higher one.
 
 **Reaching the TCP API from a container**: bid and queue endpoints identify the caller by source IP, like the shared proxy. Use the daemon's address on the container's own Docker network (e.g. `http://ddl-daemon:7123/inference/bid`). Going through a published host port (`host.docker.internal:7123`) hides the container's IP behind Docker's NAT and gets HTTP 403 `unknown container`.

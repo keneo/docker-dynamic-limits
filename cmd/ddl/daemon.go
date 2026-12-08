@@ -104,7 +104,8 @@ Environment variables:
   DDL_OPENAI_API_KEY        OpenAI API key for spending proxy
   DDL_OLLAMA_URL            Ollama server URL (e.g. http://192.168.1.100:11434)
   DDL_OLLAMA_MODELS         Comma-separated allowed model names
-  DDL_OLLAMA_MAX_QUEUE      Max queue size (default 50)
+  DDL_INFERENCE_MAX_QUEUE   Max size of the queue shared by Ollama and LM Studio (default 50)
+  DDL_OLLAMA_MAX_QUEUE      Legacy max queue size (used if DDL_INFERENCE_MAX_QUEUE unset; highest wins)
   DDL_OLLAMA_TIMEOUT        Request timeout (default 120s)
   DDL_INFERENCE_DEFAULT_BID Default bid shared by Ollama and LM Studio, milli-cents/wall-second (default 0)
   DDL_OLLAMA_DEFAULT_BID    Legacy default bid (used if DDL_INFERENCE_DEFAULT_BID unset; highest wins)
@@ -115,7 +116,7 @@ Environment variables:
   DDL_ENABLE_OLLAMA         Enable Ollama proxy (default: true if URL set)
   DDL_LMSTUDIO_URL          LM Studio server URL (e.g. http://host.docker.internal:1234)
   DDL_LMSTUDIO_MODELS       Comma-separated allowed LM Studio models
-  DDL_LMSTUDIO_MAX_QUEUE    Max LM Studio queue size (default 50)
+  DDL_LMSTUDIO_MAX_QUEUE    Legacy max queue size (see DDL_INFERENCE_MAX_QUEUE)
   DDL_LMSTUDIO_TIMEOUT      LM Studio request timeout (default 120s)
   DDL_LMSTUDIO_DEFAULT_BID  Legacy default bid (see DDL_INFERENCE_DEFAULT_BID)
   DDL_ENABLE_LMSTUDIO       Enable LM Studio proxy (default: true if URL set)
@@ -225,7 +226,7 @@ func startDaemonContainer(port int) error {
 		"DDL_ENABLE_OPENAI", "DDL_ENABLE_ANTHROPIC", "DDL_ENABLE_OLLAMA",
 		"DDL_LMSTUDIO_URL", "DDL_LMSTUDIO_MODELS", "DDL_LMSTUDIO_MAX_QUEUE",
 		"DDL_LMSTUDIO_TIMEOUT", "DDL_LMSTUDIO_DEFAULT_BID", "DDL_ENABLE_LMSTUDIO",
-		"DDL_INFERENCE_DEFAULT_BID",
+		"DDL_INFERENCE_DEFAULT_BID", "DDL_INFERENCE_MAX_QUEUE",
 	} {
 		if val := os.Getenv(envVar); val != "" {
 			runArgs = append(runArgs, "-e", envVar+"="+val)

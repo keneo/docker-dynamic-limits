@@ -518,7 +518,7 @@ func TestMaxQueueSize(t *testing.T) {
 	defer ollama.Close()
 
 	q, _, _, _ := newTestQueue(ollama.URL)
-	q.cfg.MaxQueueSize = 2
+	q.SetMaxQueueSize(2)
 	defer q.Stop()
 
 	// Fill queue: 1 active + 2 pending = max
@@ -650,7 +650,7 @@ func TestOllamaBillingSleepSubtraction(t *testing.T) {
 	// overlap the request processing time. Sleep range = [now, now+1s].
 	// The request takes ~100ms, so the entire request falls within the sleep.
 	now := time.Now()
-	q.recordSleep(now.Add(1*time.Second), 1*time.Second)
+	q.sched.recordSleep(now.Add(1*time.Second), 1*time.Second)
 
 	w := makeRequest(t, q, "c1", "llama3.2:3b", "/api/chat")
 	if w.Code != http.StatusOK {
@@ -672,23 +672,23 @@ func TestSleepDuring(t *testing.T) {
 	base := time.Now()
 
 	// Record a sleep event: at base+10s, duration 5s (so sleep was from base+5s to base+10s)
-	q.recordSleep(base.Add(10*time.Second), 5*time.Second)
+	q.sched.recordSleep(base.Add(10*time.Second), 5*time.Second)
 
 	// Query overlapping range
-	dur := q.sleepDuring(base.Add(7*time.Second), base.Add(12*time.Second))
+	dur := q.sched.sleepDuring(base.Add(7*time.Second), base.Add(12*time.Second))
 	// Sleep is [base+5s, base+10s], query is [base+7s, base+12s] → overlap is [base+7s, base+10s] = 3s
 	if dur != 3*time.Second {
 		t.Errorf("sleepDuring = %v, want 3s", dur)
 	}
 
 	// Query non-overlapping range
-	dur = q.sleepDuring(base.Add(11*time.Second), base.Add(15*time.Second))
+	dur = q.sched.sleepDuring(base.Add(11*time.Second), base.Add(15*time.Second))
 	if dur != 0 {
 		t.Errorf("sleepDuring = %v, want 0", dur)
 	}
 
 	// Query fully containing the sleep
-	dur = q.sleepDuring(base, base.Add(20*time.Second))
+	dur = q.sched.sleepDuring(base, base.Add(20*time.Second))
 	if dur != 5*time.Second {
 		t.Errorf("sleepDuring = %v, want 5s", dur)
 	}

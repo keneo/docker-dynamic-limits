@@ -2189,6 +2189,65 @@ func TestSharedInferenceBidAPI(t *testing.T) {
 	}
 }
 
+func TestSharedInferenceQueueAPI(t *testing.T) {
+	ms := testutil.NewMockStore()
+	px := proxy.NewSpendingTracker(nil)
+	srv := NewServer(ms, testutil.NewMockDocker(), testutil.NewMockEnforcement(), px, events.NewBus(), nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	do := func(method, path string, body interface{}) (int, map[string]interface{}) {
+		t.Helper()
+		var rd io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rd = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, rd)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		var out map[string]interface{}
+		json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	if code, _ := do(http.MethodGet, "/inference/queue", nil); code != http.StatusNotFound {
+		t.Errorf("GET /inference/queue before any provider: %d, want 404", code)
+	}
+
+	// Ollama configured first, LM Studio lazily later: both on one scheduler.
+	do(http.MethodPut, "/config", map[string]interface{}{"ollama_url": "http://host.docker.internal:11434"})
+	do(http.MethodPut, "/config", map[string]interface{}{"lmstudio_url": "http://host.docker.internal:1234"})
+	if srv.ollama.Scheduler() != srv.lmstudio.Scheduler() || srv.sched != srv.ollama.Scheduler() {
+		t.Fatal("Ollama and LM Studio queues must share the server's scheduler")
+	}
+	for _, p := range []string{"/inference/queue", "/ollama/queue", "/lmstudio/queue"} {
+		if code, out := do(http.MethodGet, p, nil); code != http.StatusOK || out["size"] != float64(0) {
+			t.Errorf("GET %s: %d %v", p, code, out)
+		}
+	}
+
+	// One queue size; the per-provider keys are aliases.
+	_, cfg := do(http.MethodPut, "/config", map[string]interface{}{"lmstudio_queue_size": 7})
+	for _, k := range []string{"inference_queue_size", "ollama_queue_size", "lmstudio_queue_size"} {
+		if cfg[k] != float64(7) {
+			t.Errorf("%s = %v, want 7", k, cfg[k])
+		}
+	}
+	_, cfg = do(http.MethodPut, "/config", map[string]interface{}{"inference_queue_size": 9})
+	if cfg["ollama_queue_size"] != float64(9) || srv.sched.MaxSize() != 9 {
+		t.Errorf("queue size after inference_queue_size: %v / %d", cfg["ollama_queue_size"], srv.sched.MaxSize())
+	}
+
+	c, _ := ms.RegisterContainer("abcdef123456789000", "creature")
+	if code, out := do(http.MethodDelete, "/containers/"+c.ID+"/inference/queue", nil); code != http.StatusOK || out["cancelled"] != false {
+		t.Errorf("DELETE inference queue: %d %v", code, out)
+	}
+}
+
 func TestOpenRouterConfig(t *testing.T) {
 	px := proxy.NewSpendingTracker(nil)
 	srv := NewServer(testutil.NewMockStore(), testutil.NewMockDocker(), testutil.NewMockEnforcement(), px, events.NewBus(), nil)

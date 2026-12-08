@@ -947,6 +947,7 @@
         { key: 'lmstudio-queue-size', json: 'lmstudio_queue_size' },
         { key: 'lmstudio-timeout', json: 'lmstudio_timeout' },
         { key: 'inference-default-bid', json: 'inference_default_bid' },
+        { key: 'inference-queue-size', json: 'inference_queue_size' },
         { key: 'error-webhooks', json: 'error_webhooks', isList: true },
         { key: 'keep-limits-consistent', json: 'keep_limits_consistent' }
     ];

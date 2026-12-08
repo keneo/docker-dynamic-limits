@@ -13,7 +13,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -69,12 +68,15 @@ type Config struct {
 	Provider       Provider      // zero value = ProviderOllama
 	OllamaURL      string        // server base URL, e.g. http://192.168.1.100:11434 or http://host.docker.internal:1234
 	AllowedModels  []string      // e.g. ["llama3.2:3b", "qwen3:8b"]
-	MaxQueueSize   int           // default 50
+	MaxQueueSize   int           // default 50; used only when Scheduler is nil
 	RequestTimeout time.Duration // timeout for Ollama HTTP call, default 120s
 	DefaultBid     int64         // default bid in milli-cents per wall-second (used only when Bids is nil)
 	// Bids is the bid book shared with other inference queues; nil creates
 	// a private one with DefaultBid.
 	Bids *BidBook
+	// Scheduler is the bid queue shared with other inference queues whose
+	// servers use the same GPU; nil creates a private one with MaxQueueSize.
+	Scheduler *Scheduler
 }
 
 // result is sent back to the waiting HTTP handler.
@@ -97,7 +99,8 @@ type entry struct {
 	timeout     time.Duration // 0 = unlimited
 	resultCh    chan *result  // buffered(1)
 	cancelled   int32         // atomic flag
-	started     bool          // popped by the processor (guarded by Queue.mu); queue_timeout no longer applies
+	started     bool          // popped by the processor (guarded by Scheduler.mu); queue_timeout no longer applies
+	q           *Queue        // provider queue the request came in through
 	ctx         context.Context
 	cancel      context.CancelFunc
 }
@@ -112,6 +115,7 @@ type QueueStatusResponse struct {
 // QueueEntry is a single entry in the queue status response.
 type QueueEntry struct {
 	ContainerID string    `json:"container_id"`
+	Provider    string    `json:"provider"`
 	Model       string    `json:"model"`
 	Bid         int64     `json:"bid"`
 	EnqueuedAt  time.Time `json:"enqueued_at"`
@@ -134,19 +138,13 @@ type Queue struct {
 	bus    *events.Bus
 	client *http.Client
 
-	bids *BidBook // standing bids, shared with the other inference queue
+	bids     *BidBook   // standing bids, shared with the other inference queue
+	sched    *Scheduler // bid queue, shared with the other inference queue on the same GPU
+	ownSched bool       // sched was created for this queue alone
 
-	mu      sync.Mutex
-	entries []*entry // sorted: highest bid first, FIFO for equal bids
-	active  *entry   // currently being processed by Ollama
-
-	sleepMu     sync.Mutex
-	sleepEvents []sleepEvent
+	mu sync.Mutex // guards cfg and onActivity
 
 	onActivity ActivityRecorder // optional callback for proxy activity recording
-
-	wake chan struct{} // buffered(1), signals processor
-	done chan struct{} // shutdown
 }
 
 // NewQueue creates a new inference queue and starts the processor goroutine.
@@ -163,38 +161,33 @@ func NewQueue(cfg Config, px proxy.SpendingProxy, st store.DataStore, bus *event
 	if cfg.Bids == nil {
 		cfg.Bids = NewBidBook(st, cfg.DefaultBid)
 	}
+	ownSched := cfg.Scheduler == nil
+	if ownSched {
+		cfg.Scheduler = NewScheduler(cfg.MaxQueueSize)
+	}
 
 	q := &Queue{
-		cfg:    cfg,
-		proxy:  px,
-		store:  st,
-		bus:    bus,
-		client: &http.Client{Timeout: cfg.RequestTimeout},
-		bids:   cfg.Bids,
-		wake:   make(chan struct{}, 1),
-		done:   make(chan struct{}),
+		cfg:      cfg,
+		proxy:    px,
+		store:    st,
+		bus:      bus,
+		client:   &http.Client{Timeout: cfg.RequestTimeout},
+		bids:     cfg.Bids,
+		sched:    cfg.Scheduler,
+		ownSched: ownSched,
 	}
 	cfg.Bids.attach(q)
-	go q.processLoop()
-	go q.sleepDetectorLoop()
 	return q
 }
 
-// Stop shuts down the queue processor and drains pending entries with errors.
+// Stop shuts the queue down: a private scheduler is stopped; on a shared
+// one only this provider's requests are failed.
 func (q *Queue) Stop() {
-	close(q.done)
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	for _, e := range q.entries {
-		if atomic.CompareAndSwapInt32(&e.cancelled, 0, 1) {
-			e.cancel()
-			e.resultCh <- &result{err: fmt.Errorf("queue shutting down")}
-		}
+	if q.ownSched {
+		q.sched.Stop()
+		return
 	}
-	q.entries = nil
-	if q.active != nil {
-		q.active.cancel()
-	}
+	q.sched.cancelWhere(func(e *entry) bool { return e.q == q }, "", "queue shutting down", true)
 }
 
 // Name returns the provider name ("ollama", "lmstudio").
@@ -267,22 +260,6 @@ func (q *Queue) HandleRequest(containerID string, w http.ResponseWriter, r *http
 		}
 	}
 
-	// Check one-per-container (pending or active)
-	q.mu.Lock()
-	if q.active != nil && q.active.containerID == containerID {
-		q.mu.Unlock()
-		http.Error(w, `{"error":"container already has an active request"}`, http.StatusConflict)
-		return
-	}
-	for _, e := range q.entries {
-		if e.containerID == containerID && atomic.LoadInt32(&e.cancelled) == 0 {
-			q.mu.Unlock()
-			http.Error(w, `{"error":"container already has a pending request"}`, http.StatusConflict)
-			return
-		}
-	}
-	q.mu.Unlock()
-
 	// Extract and strip queue_timeout
 	var queueTimeout time.Duration
 	if qt, ok := bodyMap["queue_timeout"]; ok {
@@ -305,16 +282,7 @@ func (q *Queue) HandleRequest(containerID string, w http.ResponseWriter, r *http
 		return
 	}
 
-	// Get current bid
-	q.mu.Lock()
 	bid := q.bids.Effective(containerID)
-
-	// Check queue size
-	if len(q.entries) >= q.cfg.MaxQueueSize {
-		q.mu.Unlock()
-		http.Error(w, `{"error":"queue is full"}`, http.StatusServiceUnavailable)
-		return
-	}
 
 	fwd := http.Header{}
 	for _, h := range q.cfg.Provider.ForwardHeaders {
@@ -334,13 +302,19 @@ func (q *Queue) HandleRequest(containerID string, w http.ResponseWriter, r *http
 		enqueuedAt:  time.Now(),
 		timeout:     queueTimeout,
 		resultCh:    make(chan *result, 1),
+		q:           q,
 		ctx:         ctx,
 		cancel:      cancel,
 	}
 
-	q.entries = append(q.entries, e)
-	q.sortEntries()
-	q.mu.Unlock()
+	// One request per container (pending or active) across every queue on
+	// the scheduler, and the queue size limit.
+	if status, msg := q.sched.enqueue(e); status != 0 {
+		cancel()
+		b, _ := json.Marshal(map[string]string{"error": msg})
+		http.Error(w, string(b), status)
+		return
+	}
 
 	// Emit enqueue event
 	if q.bus != nil {
@@ -348,12 +322,6 @@ func (q *Queue) HandleRequest(containerID string, w http.ResponseWriter, r *http
 			Model: modelName,
 			Bid:   bid,
 		})
-	}
-
-	// Signal processor
-	select {
-	case q.wake <- struct{}{}:
-	default:
 	}
 
 	// Wait for result
@@ -383,18 +351,12 @@ func (q *Queue) HandleRequest(containerID string, w http.ResponseWriter, r *http
 		case <-timeoutCh:
 			// queue_timeout limits the wait for a turn only: once the
 			// processor has started the request it runs to completion.
-			q.mu.Lock()
-			started := e.started
-			if !started {
-				atomic.StoreInt32(&e.cancelled, 1)
-			}
-			q.mu.Unlock()
-			if started {
+			if q.sched.markTimedOut(e) {
 				timeoutCh = nil
 				continue
 			}
 			e.cancel()
-			q.removeEntry(e)
+			q.sched.removeEntry(e)
 			if q.bus != nil {
 				q.bus.PublishData(q.cfg.Provider.CancelEvent, containerID, events.OllamaCancelData{Reason: "timeout"})
 			}
@@ -406,7 +368,7 @@ func (q *Queue) HandleRequest(containerID string, w http.ResponseWriter, r *http
 			// billed); an active one is aborted via its context and not billed.
 			atomic.StoreInt32(&e.cancelled, 1)
 			e.cancel()
-			q.removeEntry(e)
+			q.sched.removeEntry(e)
 			if q.bus != nil {
 				q.bus.PublishData(q.cfg.Provider.CancelEvent, containerID, events.OllamaCancelData{Reason: "cancelled"})
 			}
@@ -423,14 +385,7 @@ func (q *Queue) SetBid(containerID string, bid int64) {
 
 // applyBid updates the bid of a container's pending entries and re-sorts.
 func (q *Queue) applyBid(containerID string, bid int64) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	for _, e := range q.entries {
-		if e.containerID == containerID && atomic.LoadInt32(&e.cancelled) == 0 {
-			e.bid = bid
-		}
-	}
-	q.sortEntries()
+	q.sched.applyBid(containerID, bid)
 }
 
 // GetBid returns the current standing bid for a container.
@@ -446,112 +401,36 @@ func (q *Queue) RestoreBids(containerIDs []string) {
 	q.bids.Restore(containerIDs)
 }
 
-// CancelEntry cancels a pending entry for a container.
+// Scheduler returns the queue's scheduler (shared with the other inference
+// queue when both use one GPU).
+func (q *Queue) Scheduler() *Scheduler { return q.sched }
+
+// CancelEntry cancels the container's pending request made through this
+// provider. The active request is not affected.
 func (q *Queue) CancelEntry(containerID string) bool {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	for i, e := range q.entries {
-		if e.containerID == containerID && atomic.CompareAndSwapInt32(&e.cancelled, 0, 1) {
-			e.cancel()
-			e.resultCh <- &result{err: fmt.Errorf("cancelled")}
-			q.entries = append(q.entries[:i], q.entries[i+1:]...)
-			if q.bus != nil {
-				q.bus.PublishData(q.cfg.Provider.CancelEvent, containerID, events.OllamaCancelData{Reason: "cancelled"})
-			}
-			return true
-		}
-	}
-	return false
+	return q.sched.cancelWhere(func(e *entry) bool {
+		return e.containerID == containerID && e.q == q
+	}, "cancelled", "cancelled", false)
 }
 
-// CancelAllPending cancels all pending entries and the active request for a container,
-// but keeps the standing bid (unlike RemoveContainer which also removes the bid).
+// CancelAllPending cancels the container's pending and active requests on
+// the queue's scheduler (all providers sharing it), but keeps the standing
+// bid (unlike RemoveContainer which also removes the bid).
 func (q *Queue) CancelAllPending(containerID string) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-
-	// Cancel pending entries
-	remaining := q.entries[:0]
-	for _, e := range q.entries {
-		if e.containerID == containerID {
-			if atomic.CompareAndSwapInt32(&e.cancelled, 0, 1) {
-				e.cancel()
-				e.resultCh <- &result{err: fmt.Errorf("container frozen")}
-				if q.bus != nil {
-					q.bus.PublishData(q.cfg.Provider.CancelEvent, containerID, events.OllamaCancelData{Reason: "frozen"})
-				}
-			}
-		} else {
-			remaining = append(remaining, e)
-		}
-	}
-	q.entries = remaining
-
-	// Cancel active request if it's for this container
-	if q.active != nil && q.active.containerID == containerID {
-		q.active.cancel()
-	}
+	q.sched.cancelWhere(func(e *entry) bool { return e.containerID == containerID }, "frozen", "container frozen", true)
 }
 
-// RemoveContainer cancels pending entries, removes bid, discards active if being processed.
+// RemoveContainer cancels the container's pending and active requests and
+// removes its bid.
 func (q *Queue) RemoveContainer(containerID string) {
 	q.bids.Remove(containerID)
-	q.mu.Lock()
-	defer q.mu.Unlock()
-
-	// Cancel pending entries
-	remaining := q.entries[:0]
-	for _, e := range q.entries {
-		if e.containerID == containerID {
-			if atomic.CompareAndSwapInt32(&e.cancelled, 0, 1) {
-				e.cancel()
-				e.resultCh <- &result{err: fmt.Errorf("container removed")}
-				if q.bus != nil {
-					q.bus.PublishData(q.cfg.Provider.CancelEvent, containerID, events.OllamaCancelData{Reason: "removed"})
-				}
-			}
-		} else {
-			remaining = append(remaining, e)
-		}
-	}
-	q.entries = remaining
-
-	// Cancel active request if it's for this container
-	if q.active != nil && q.active.containerID == containerID {
-		q.active.cancel()
-	}
+	q.sched.cancelWhere(func(e *entry) bool { return e.containerID == containerID }, "removed", "container removed", true)
 }
 
-// QueueStatus returns the current queue state.
+// QueueStatus returns the state of the queue's scheduler: with a shared
+// scheduler, the requests of every provider on it (see QueueEntry.Provider).
 func (q *Queue) QueueStatus() QueueStatusResponse {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-
-	resp := QueueStatusResponse{
-		Size: len(q.entries),
-	}
-
-	if q.active != nil {
-		resp.Active = &QueueEntry{
-			ContainerID: q.active.containerID,
-			Model:       q.active.model,
-			Bid:         q.active.bid,
-			EnqueuedAt:  q.active.enqueuedAt,
-		}
-	}
-
-	for _, e := range q.entries {
-		if atomic.LoadInt32(&e.cancelled) == 0 {
-			resp.Pending = append(resp.Pending, QueueEntry{
-				ContainerID: e.containerID,
-				Model:       e.model,
-				Bid:         e.bid,
-				EnqueuedAt:  e.enqueuedAt,
-			})
-		}
-	}
-
-	return resp
+	return q.sched.Status()
 }
 
 // AllowedModels returns the configured model allowlist.
@@ -565,6 +444,7 @@ func (q *Queue) GetConfig() Config {
 	defer q.mu.Unlock()
 	cfg := q.cfg
 	cfg.DefaultBid = q.bids.Default()
+	cfg.MaxQueueSize = q.sched.MaxSize()
 	cfg.AllowedModels = make([]string, len(q.cfg.AllowedModels))
 	copy(cfg.AllowedModels, q.cfg.AllowedModels)
 	return cfg
@@ -578,11 +458,10 @@ func (q *Queue) SetAllowedModels(models []string) {
 	copy(q.cfg.AllowedModels, models)
 }
 
-// SetMaxQueueSize updates the maximum queue size at runtime.
+// SetMaxQueueSize updates the maximum queue size at runtime (of the
+// scheduler, so shared with the other inference queue on it).
 func (q *Queue) SetMaxQueueSize(size int) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.cfg.MaxQueueSize = size
+	q.sched.SetMaxSize(size)
 }
 
 // SetRequestTimeout updates the Ollama request timeout at runtime.
@@ -648,48 +527,6 @@ func (q *Queue) Matches(reqHost string) bool {
 	return port == "" || u.Port() == "" || port == u.Port()
 }
 
-// processLoop is the queue processor goroutine.
-func (q *Queue) processLoop() {
-	for {
-		select {
-		case <-q.done:
-			return
-		case <-q.wake:
-		}
-
-		for {
-			e := q.popNext()
-			if e == nil {
-				break
-			}
-
-			q.mu.Lock()
-			q.active = e
-			q.mu.Unlock()
-
-			q.processEntry(e)
-
-			q.mu.Lock()
-			q.active = nil
-			q.mu.Unlock()
-		}
-	}
-}
-
-func (q *Queue) popNext() *entry {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	for len(q.entries) > 0 {
-		e := q.entries[0]
-		q.entries = q.entries[1:]
-		if atomic.LoadInt32(&e.cancelled) == 0 {
-			e.started = true
-			return e
-		}
-	}
-	return nil
-}
-
 func (q *Queue) processEntry(e *entry) {
 	q.mu.Lock()
 	targetURL := q.cfg.OllamaURL + e.path
@@ -713,7 +550,7 @@ func (q *Queue) processEntry(e *entry) {
 	resp, err := q.client.Do(req)
 	end := time.Now().Round(0)
 	wallSeconds := end.Sub(start).Seconds()
-	sleepDur := q.sleepDuring(start, end)
+	sleepDur := q.sched.sleepDuring(start, end)
 	wallSeconds -= sleepDur.Seconds()
 	if wallSeconds < 0 {
 		wallSeconds = 0
@@ -787,75 +624,6 @@ func (q *Queue) processEntry(e *entry) {
 		header:     resp.Header,
 		body:       body,
 	}
-}
-
-func (q *Queue) sleepDetectorLoop() {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	last := time.Now().Round(0) // strip monotonic reading for wall-clock comparison
-	for {
-		select {
-		case <-q.done:
-			return
-		case <-ticker.C:
-			now := time.Now().Round(0) // strip monotonic reading
-			elapsed := now.Sub(last)
-			last = now
-			if elapsed > 5*time.Second {
-				q.recordSleep(now, elapsed-time.Second)
-				// Reset the ticker — after VM suspend/resume the internal
-				// monotonic-based timer can get stuck.
-				ticker.Reset(time.Second)
-			}
-		}
-	}
-}
-
-func (q *Queue) recordSleep(at time.Time, duration time.Duration) {
-	q.sleepMu.Lock()
-	defer q.sleepMu.Unlock()
-	q.sleepEvents = append(q.sleepEvents, sleepEvent{at: at, duration: duration})
-}
-
-// sleepDuring returns the total sleep duration overlapping with the [start, end) range.
-func (q *Queue) sleepDuring(start, end time.Time) time.Duration {
-	q.sleepMu.Lock()
-	defer q.sleepMu.Unlock()
-	var total time.Duration
-	for _, se := range q.sleepEvents {
-		sleepStart := se.at.Add(-se.duration)
-		sleepEnd := se.at
-		// Overlap with [start, end)
-		overlapStart := sleepStart
-		if start.After(overlapStart) {
-			overlapStart = start
-		}
-		overlapEnd := sleepEnd
-		if end.Before(overlapEnd) {
-			overlapEnd = end
-		}
-		if overlapEnd.After(overlapStart) {
-			total += overlapEnd.Sub(overlapStart)
-		}
-	}
-	return total
-}
-
-func (q *Queue) removeEntry(target *entry) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	for i, e := range q.entries {
-		if e == target {
-			q.entries = append(q.entries[:i], q.entries[i+1:]...)
-			return
-		}
-	}
-}
-
-func (q *Queue) sortEntries() {
-	sort.SliceStable(q.entries, func(i, j int) bool {
-		return q.entries[i].bid > q.entries[j].bid
-	})
 }
 
 func (q *Queue) isModelAllowed(model string) bool {

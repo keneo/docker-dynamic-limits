@@ -155,8 +155,12 @@ func main() {
 	}
 
 	// Local inference queues (bid-priority, billed wall-clock × bid). Both
-	// share one standing bid per container and one default bid.
+	// share one standing bid per container and one default bid, and one
+	// scheduler: they compute on the same GPU, so only one request of either
+	// provider runs at a time.
 	bids := ollama.NewBidBook(st, sharedDefaultBid())
+	sched := ollama.NewScheduler(sharedMaxQueue())
+	defer sched.Stop()
 	if containers, err := st.ListContainers(); err == nil {
 		ids := make([]string, len(containers))
 		for i, c := range containers {
@@ -164,11 +168,11 @@ func main() {
 		}
 		bids.Restore(ids)
 	}
-	oq := startInferenceQueue(ollama.ProviderOllama, "OLLAMA", px, st, bus, bids)
+	oq := startInferenceQueue(ollama.ProviderOllama, "OLLAMA", px, st, bus, bids, sched)
 	if oq != nil {
 		defer oq.Stop()
 	}
-	lq := startInferenceQueue(ollama.ProviderLMStudio, "LMSTUDIO", px, st, bus, bids)
+	lq := startInferenceQueue(ollama.ProviderLMStudio, "LMSTUDIO", px, st, bus, bids, sched)
 	if lq != nil {
 		defer lq.Stop()
 	}
@@ -180,6 +184,7 @@ func main() {
 	configPath := filepath.Join(filepath.Dir(*dbPath), "config.json")
 	srv := api.NewServer(st, dc, em, px, bus, oq, configPath)
 	srv.SetBidBook(bids)
+	srv.SetScheduler(sched)
 	if lq != nil {
 		srv.SetLMStudioQueue(lq)
 	}
@@ -282,11 +287,30 @@ func sharedDefaultBid() int64 {
 	return bid
 }
 
+// sharedMaxQueue returns the size limit of the shared inference queue:
+// DDL_INFERENCE_MAX_QUEUE, or else the highest of the legacy
+// DDL_OLLAMA_MAX_QUEUE and DDL_LMSTUDIO_MAX_QUEUE, or 50.
+func sharedMaxQueue() int {
+	if v := os.Getenv("DDL_INFERENCE_MAX_QUEUE"); v != "" {
+		return parseIntOr(v, 50)
+	}
+	n := 0
+	for _, k := range []string{"DDL_OLLAMA_MAX_QUEUE", "DDL_LMSTUDIO_MAX_QUEUE"} {
+		if v := parseIntOr(os.Getenv(k), 0); v > n {
+			n = v
+		}
+	}
+	if n == 0 {
+		n = 50
+	}
+	return n
+}
+
 // startInferenceQueue creates a provider's queue from DDL_<PREFIX>_URL,
-// _MODELS, _MAX_QUEUE, _TIMEOUT and DDL_ENABLE_<PREFIX> on the shared bid book, wires it
-// into the proxy and restores persisted bids. Returns nil when the URL is unset
+// _MODELS, _TIMEOUT and DDL_ENABLE_<PREFIX> on the shared bid book and
+// scheduler, and wires it into the proxy. Returns nil when the URL is unset
 // or the provider is disabled.
-func startInferenceQueue(provider ollama.Provider, prefix string, px *proxy.SpendingTracker, st *store.Store, bus *events.Bus, bids *ollama.BidBook) *ollama.Queue {
+func startInferenceQueue(provider ollama.Provider, prefix string, px *proxy.SpendingTracker, st *store.Store, bus *events.Bus, bids *ollama.BidBook, sched *ollama.Scheduler) *ollama.Queue {
 	serverURL := os.Getenv("DDL_" + prefix + "_URL")
 	if serverURL == "" || !envBoolOr("DDL_ENABLE_"+prefix, true) {
 		return nil
@@ -295,9 +319,9 @@ func startInferenceQueue(provider ollama.Provider, prefix string, px *proxy.Spen
 		Provider:       provider,
 		OllamaURL:      serverURL,
 		AllowedModels:  parseCSV(os.Getenv("DDL_" + prefix + "_MODELS")),
-		MaxQueueSize:   parseIntOr(os.Getenv("DDL_"+prefix+"_MAX_QUEUE"), 50),
 		RequestTimeout: parseDurationOr(os.Getenv("DDL_"+prefix+"_TIMEOUT"), 120*time.Second),
 		Bids:           bids,
+		Scheduler:      sched,
 	}
 	q := ollama.NewQueue(cfg, px, st, bus)
 	q.SetActivityRecorder(func(containerID string, act proxy.ProxyActivity) {
@@ -370,4 +394,3 @@ func parseDurationOr(s string, defaultVal time.Duration) time.Duration {
 	}
 	return d
 }
-

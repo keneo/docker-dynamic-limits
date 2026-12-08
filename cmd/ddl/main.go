@@ -82,7 +82,8 @@ Environment variables:
   DDL_OPENAI_API_KEY        OpenAI API key for spending proxy relay
   DDL_OLLAMA_URL            Ollama server URL (enables Ollama inference proxy)
   DDL_OLLAMA_MODELS         Comma-separated allowed models (e.g. llama3.2:3b,qwen3:8b)
-  DDL_OLLAMA_MAX_QUEUE      Max queue size (default 50)
+  DDL_INFERENCE_MAX_QUEUE   Max size of the queue shared by Ollama and LM Studio (default 50)
+  DDL_OLLAMA_MAX_QUEUE      Legacy max queue size (used if DDL_INFERENCE_MAX_QUEUE unset; highest wins)
   DDL_OLLAMA_TIMEOUT        Request timeout (default 120s)
   DDL_INFERENCE_DEFAULT_BID Default bid shared by Ollama and LM Studio, milli-cents per wall-second (default 0)
   DDL_OLLAMA_DEFAULT_BID    Legacy default bid (used if DDL_INFERENCE_DEFAULT_BID unset; highest wins)
@@ -93,7 +94,7 @@ Environment variables:
   DDL_ENABLE_OLLAMA         Enable/disable Ollama proxy (true/false)
   DDL_LMSTUDIO_URL          LM Studio server URL (enables LM Studio inference proxy)
   DDL_LMSTUDIO_MODELS       Comma-separated allowed LM Studio models
-  DDL_LMSTUDIO_MAX_QUEUE    Max LM Studio queue size (default 50)
+  DDL_LMSTUDIO_MAX_QUEUE    Legacy max queue size (see DDL_INFERENCE_MAX_QUEUE)
   DDL_LMSTUDIO_TIMEOUT      LM Studio request timeout (default 120s)
   DDL_LMSTUDIO_DEFAULT_BID  Legacy default bid (see DDL_INFERENCE_DEFAULT_BID)
   DDL_ENABLE_LMSTUDIO       Enable/disable LM Studio proxy (true/false)`,

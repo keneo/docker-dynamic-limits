@@ -345,3 +345,187 @@ func TestParseTokenUsage(t *testing.T) {
 		}
 	}
 }
+
+// sharedFixture holds an Ollama and an LM Studio queue on one scheduler and
+// bid book, each backed by a mock server that records the order of requests
+// and the highest number of requests running at once across both.
+type sharedFixture struct {
+	oq, lq  *Queue
+	sched   *Scheduler
+	mp      *testutil.MockProxy
+	bus     *events.Bus
+	mu      sync.Mutex
+	order   []string
+	running int
+	maxConc int
+	close   func()
+}
+
+func newSharedFixture(t *testing.T, delay time.Duration) *sharedFixture {
+	f := &sharedFixture{mp: testutil.NewMockProxy(), bus: events.NewBus()}
+	handler := func(provider string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			var body map[string]interface{}
+			json.Unmarshal(b, &body)
+			f.mu.Lock()
+			f.order = append(f.order, fmt.Sprintf("%s:%v", provider, body["tag"]))
+			f.running++
+			if f.running > f.maxConc {
+				f.maxConc = f.running
+			}
+			f.mu.Unlock()
+			defer func() { f.mu.Lock(); f.running--; f.mu.Unlock() }()
+			select {
+			case <-time.After(delay):
+			case <-r.Context().Done():
+				return
+			}
+			io.WriteString(w, `{"done":true}`)
+		}
+	}
+	os := httptest.NewServer(handler("ollama"))
+	ls := httptest.NewServer(handler("lmstudio"))
+	ms := testutil.NewMockStore()
+	book := NewBidBook(ms, 0)
+	f.sched = NewScheduler(10)
+	f.oq = NewQueue(Config{OllamaURL: os.URL, Bids: book, Scheduler: f.sched, RequestTimeout: 5 * time.Second}, f.mp, ms, f.bus)
+	f.lq = NewQueue(Config{Provider: ProviderLMStudio, OllamaURL: ls.URL, Bids: book, Scheduler: f.sched, RequestTimeout: 5 * time.Second}, f.mp, ms, f.bus)
+	f.close = func() {
+		f.oq.Stop()
+		f.lq.Stop()
+		f.sched.Stop()
+		os.Close()
+		ls.Close()
+	}
+	return f
+}
+
+// send issues a request through q in the background; the client gives up
+// after `after` (0 = never).
+func (f *sharedFixture) send(q *Queue, containerID string, tag int, after time.Duration) chan int {
+	path := "/api/chat"
+	if q == f.lq {
+		path = "/v1/messages"
+	}
+	done := make(chan int, 1)
+	go func() {
+		data, _ := json.Marshal(map[string]interface{}{"model": "m", "tag": tag})
+		ctx := context.Background()
+		if after > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, after)
+			defer cancel()
+		}
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(data)).WithContext(ctx)
+		w := httptest.NewRecorder()
+		q.HandleRequest(containerID, w, req)
+		done <- w.Code
+	}()
+	return done
+}
+
+func TestSharedSchedulerOneAtATimeByBid(t *testing.T) {
+	f := newSharedFixture(t, 150*time.Millisecond)
+	defer f.close()
+	f.oq.SetBid("low", 10)
+	f.lq.SetBid("high", 900)
+	f.oq.SetBid("first", 1)
+
+	first := f.send(f.oq, "first", 1, 0)
+	time.Sleep(30 * time.Millisecond) // "first" is running on Ollama
+	low := f.send(f.oq, "low", 2, 0)
+	time.Sleep(10 * time.Millisecond)
+	high := f.send(f.lq, "high", 3, 0)
+	time.Sleep(10 * time.Millisecond)
+
+	st := f.oq.QueueStatus()
+	if st.Active == nil || st.Active.ContainerID != "first" || st.Active.Provider != "ollama" {
+		t.Fatalf("active = %+v, want first on ollama", st.Active)
+	}
+	if len(st.Pending) != 2 || st.Pending[0].ContainerID != "high" || st.Pending[0].Provider != "lmstudio" ||
+		st.Pending[1].ContainerID != "low" || st.Pending[1].Provider != "ollama" {
+		t.Fatalf("pending = %+v, want high (lmstudio) then low (ollama)", st.Pending)
+	}
+	if lst := f.lq.QueueStatus(); len(lst.Pending) != 2 || lst.Active == nil {
+		t.Errorf("LM Studio queue status must show the whole shared queue, got %+v", lst)
+	}
+
+	for _, c := range []chan int{first, low, high} {
+		if code := <-c; code != http.StatusOK {
+			t.Errorf("status = %d, want 200", code)
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.maxConc != 1 {
+		t.Errorf("max concurrent upstream requests = %d, want 1", f.maxConc)
+	}
+	want := []string{"ollama:1", "lmstudio:3", "ollama:2"}
+	if fmt.Sprint(f.order) != fmt.Sprint(want) {
+		t.Errorf("order = %v, want %v", f.order, want)
+	}
+}
+
+func TestSharedSchedulerOneRequestPerContainer(t *testing.T) {
+	f := newSharedFixture(t, 200*time.Millisecond)
+	defer f.close()
+
+	a := f.send(f.oq, "c1", 1, 0)
+	time.Sleep(30 * time.Millisecond)
+	// Active on Ollama → LM Studio refused.
+	if code := <-f.send(f.lq, "c1", 2, 0); code != http.StatusConflict {
+		t.Errorf("second provider while active: status %d, want 409", code)
+	}
+	// Pending on LM Studio → Ollama refused.
+	p := f.send(f.lq, "c2", 3, 0)
+	time.Sleep(20 * time.Millisecond)
+	if code := <-f.send(f.oq, "c2", 4, 0); code != http.StatusConflict {
+		t.Errorf("second provider while pending: status %d, want 409", code)
+	}
+	<-a
+	<-p
+}
+
+func TestSharedSchedulerCancel(t *testing.T) {
+	f := newSharedFixture(t, 300*time.Millisecond)
+	defer f.close()
+
+	a := f.send(f.oq, "busy", 1, 0)
+	time.Sleep(30 * time.Millisecond)
+	p := f.send(f.lq, "c1", 2, 0)
+	time.Sleep(20 * time.Millisecond)
+
+	// DELETE /ollama/queue cancels only Ollama requests.
+	if f.oq.CancelEntry("c1") {
+		t.Error("Ollama CancelEntry cancelled an LM Studio request")
+	}
+	// DELETE /inference/queue cancels whatever provider.
+	if !f.sched.CancelEntry("c1") {
+		t.Error("Scheduler.CancelEntry did not cancel the LM Studio request")
+	}
+	if code := <-p; code != http.StatusBadGateway {
+		t.Errorf("cancelled request status = %d, want 502", code)
+	}
+	<-a
+}
+
+// A client that disconnects while its request runs frees its slot at once:
+// its next request, to either provider, is not refused with 409.
+func TestSharedSchedulerDisconnectFreesContainer(t *testing.T) {
+	f := newSharedFixture(t, 2*time.Second)
+	defer f.close()
+
+	<-f.send(f.lq, "c1", 1, 100*time.Millisecond) // gives up while running
+	time.Sleep(50 * time.Millisecond)
+	if st := f.sched.Status(); st.Active != nil || len(st.Pending) != 0 {
+		t.Fatalf("queue after disconnect = %+v, want empty", st)
+	}
+	again := f.send(f.oq, "c1", 2, 100*time.Millisecond)
+	if code := <-again; code == http.StatusConflict {
+		t.Error("request after disconnect refused with 409")
+	}
+	if s := f.mp.GetSpending("c1"); s != 0 {
+		t.Errorf("aborted requests billed %d, want 0", s)
+	}
+}
