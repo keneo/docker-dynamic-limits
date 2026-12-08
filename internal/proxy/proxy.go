@@ -44,7 +44,7 @@ type InferenceHandler interface {
 
 // SpendingTracker tracks API spending per container via an HTTP forward proxy.
 type SpendingTracker struct {
-	mu       sync.RWMutex
+	mu sync.RWMutex
 	// containerByAddr maps proxy listener address (ip:port) to container ID
 	containerByAddr map[string]string
 	// proxyAddrs maps container ID to its proxy listener address
@@ -93,12 +93,6 @@ type UpstreamErrorInfo struct {
 	RequestID    string `json:"request_id,omitempty"`
 }
 
-// ModelPricing holds per-token costs in micro-cents.
-type ModelPricing struct {
-	InputPerToken  int64 `json:"input_per_token"`
-	OutputPerToken int64 `json:"output_per_token"`
-}
-
 // ProxyActivity records a single proxied request.
 type ProxyActivity struct {
 	Timestamp    time.Time `json:"timestamp"`
@@ -111,9 +105,12 @@ type ProxyActivity struct {
 	Model        string    `json:"model"`
 	InputTokens  int64     `json:"input_tokens"`
 	OutputTokens int64     `json:"output_tokens"`
-	CostMicro    int64     `json:"cost_micro"`
-	DurationMs   int64     `json:"duration_ms"`
-	Error        string    `json:"error,omitempty"`
+	// Prompt-cache tokens (Anthropic): written (5-minute + 1-hour) and read.
+	CacheWriteTokens int64  `json:"cache_write_tokens,omitempty"`
+	CacheReadTokens  int64  `json:"cache_read_tokens,omitempty"`
+	CostMicro        int64  `json:"cost_micro"`
+	DurationMs       int64  `json:"duration_ms"`
+	Error            string `json:"error,omitempty"`
 }
 
 const (
@@ -136,24 +133,6 @@ func NewSpendingTracker(onUpdate func(containerID string, totalCents int64)) *Sp
 		errorDedup:           make(map[string]time.Time),
 		scopeSpendingBlocked: make(map[model.Scope]bool),
 		containerScopes:      make(map[string]model.Scope),
-	}
-}
-
-func defaultPrices() map[string]ModelPricing {
-	// Prices in micro-cents per token (1 cent = 1_000_000 micro-cents)
-	// These are approximate — users can override via config
-	return map[string]ModelPricing{
-		// OpenAI
-		"gpt-4":         {InputPerToken: 3000, OutputPerToken: 6000},   // $0.03/$0.06 per 1K
-		"gpt-4-turbo":   {InputPerToken: 1000, OutputPerToken: 3000},   // $0.01/$0.03 per 1K
-		"gpt-4o":        {InputPerToken: 250, OutputPerToken: 1000},    // $0.0025/$0.01 per 1K
-		"gpt-4o-mini":   {InputPerToken: 15, OutputPerToken: 60},       // $0.00015/$0.0006 per 1K
-		"gpt-3.5-turbo": {InputPerToken: 50, OutputPerToken: 150},      // $0.0005/$0.0015 per 1K
-		// Anthropic
-		"claude-3-opus":   {InputPerToken: 1500, OutputPerToken: 7500},  // $0.015/$0.075 per 1K
-		"claude-3-sonnet": {InputPerToken: 300, OutputPerToken: 1500},   // $0.003/$0.015 per 1K
-		"claude-3-haiku":  {InputPerToken: 25, OutputPerToken: 125},     // $0.00025/$0.00125 per 1K
-		"claude-haiku-4-5": {InputPerToken: 80, OutputPerToken: 400},   // $0.0008/$0.004 per 1K
 	}
 }
 
@@ -779,6 +758,8 @@ func (st *SpendingTracker) trackSpendingWithActivity(containerID string, host st
 	act.Model = u.Model
 	act.InputTokens = u.InputTokens
 	act.OutputTokens = u.OutputTokens
+	act.CacheWriteTokens = u.CacheWriteTokens
+	act.CacheReadTokens = u.CacheReadTokens
 
 	var costMicroCents int64
 	how := ""
@@ -792,19 +773,19 @@ func (st *SpendingTracker) trackSpendingWithActivity(containerID string, host st
 			how = "no cost reported, conservative estimate"
 		}
 	} else {
-		if u.InputTokens == 0 && u.OutputTokens == 0 {
+		if u.tokens() == (tokenUsage{}) {
 			return act
 		}
-		// Find pricing for this model
-		modelName := normalizeModelName(u.Model)
-		st.mu.RLock()
-		pricing, found := st.prices[modelName]
-		st.mu.RUnlock()
-		if !found {
-			pricing = ModelPricing{InputPerToken: 1000, OutputPerToken: 3000}
+		pricing, key := st.priceFor(u.Model)
+		var notes string
+		costMicroCents, notes = pricing.costMicroCents(u.tokens())
+		how = "price table " + key
+		if key == "" {
+			how = "unknown model, default price"
 		}
-		costMicroCents = CalculateSpendingMicroCents(u.InputTokens, u.OutputTokens, pricing)
-		how = "price table"
+		if notes != "" {
+			how += ", " + notes
+		}
 	}
 	if costMicroCents == 0 {
 		return act
@@ -820,15 +801,10 @@ func (st *SpendingTracker) trackSpendingWithActivity(containerID string, host st
 		st.onSpendingUpdate(containerID, newTotal/1_000)
 	}
 
-	log.Printf("[proxy] container %s: %d input + %d output tokens (%s, %s) = %d micro-cents (total: %d milli-cents)",
-		containerID, u.InputTokens, u.OutputTokens, u.Model, how, costMicroCents, newTotal/1_000)
+	log.Printf("[proxy] container %s: %d input + %d output + %d cache write + %d cache read tokens (%s, %s) = %d micro-cents (total: %d milli-cents)",
+		containerID, u.InputTokens, u.OutputTokens, u.CacheWriteTokens, u.CacheReadTokens, u.Model, how, costMicroCents, newTotal/1_000)
 
 	return act
-}
-
-// CalculateSpendingMicroCents calculates the cost in micro-cents from token counts and pricing.
-func CalculateSpendingMicroCents(inputTokens, outputTokens int64, pricing ModelPricing) int64 {
-	return inputTokens*pricing.InputPerToken + outputTokens*pricing.OutputPerToken
 }
 
 // stripPort removes the port suffix from a host string (e.g. "api.openai.com:8080" -> "api.openai.com").
@@ -837,22 +813,6 @@ func stripPort(host string) string {
 		return h
 	}
 	return host
-}
-
-func normalizeModelName(model string) string {
-	// Strip date suffixes and version details
-	model = strings.ToLower(model)
-	// Map known prefixes
-	prefixes := []string{
-		"gpt-4o-mini", "gpt-4o", "gpt-4-turbo", "gpt-4", "gpt-3.5-turbo",
-		"claude-haiku-4-5", "claude-3-opus", "claude-3-sonnet", "claude-3-haiku",
-	}
-	for _, p := range prefixes {
-		if strings.HasPrefix(model, p) {
-			return p
-		}
-	}
-	return model
 }
 
 // ConnectHandler returns an HTTP handler that handles CONNECT method for HTTPS proxying.
@@ -911,7 +871,23 @@ func (st *SpendingTracker) handleConnect(containerID string, w http.ResponseWrit
 	<-done
 }
 
-// LoadPrices loads custom pricing from a JSON reader.
+// priceFor returns the price of a model and the price-table key it matched
+// ("" and the default price for an unknown model).
+func (st *SpendingTracker) priceFor(model string) (ModelPricing, string) {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	keys := make([]string, 0, len(st.prices))
+	for k := range st.prices {
+		keys = append(keys, k)
+	}
+	if k := matchModel(model, keys); k != "" {
+		return st.prices[k], k
+	}
+	return defaultUnknownPricing, ""
+}
+
+// LoadPrices loads custom pricing (model → ModelPricing JSON, USD per
+// million tokens) from a JSON reader.
 func (st *SpendingTracker) LoadPrices(r io.Reader) error {
 	var prices map[string]ModelPricing
 	data, err := io.ReadAll(r)
@@ -998,4 +974,3 @@ func (st *SpendingTracker) SetResolveOverrides(overrides map[string]string) {
 		},
 	}
 }
-

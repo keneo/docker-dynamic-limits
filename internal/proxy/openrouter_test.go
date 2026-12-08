@@ -69,15 +69,15 @@ func TestOpenRouterBilledByReportedCost(t *testing.T) {
 
 	// Null cost: conservative estimate ($15 / $75 per million tokens).
 	st.trackSpending("c2", OpenRouterHost, []byte(`{"model":"x/y","usage":{"input_tokens":1000,"output_tokens":1000,"cost":null}}`))
-	want := (1000*openRouterFallbackPricing.InputPerToken + 1000*openRouterFallbackPricing.OutputPerToken) / 1000
+	want := CalculateSpendingMicroCents(1000, 1000, openRouterFallbackPricing) / 1000
 	if got := st.GetSpending("c2"); got != want {
 		t.Errorf("null cost: spending = %d, want %d (fallback estimate)", got, want)
 	}
 
 	// Anthropic ignores a cost field and keeps using the price table.
 	st.trackSpending("c3", "api.anthropic.com", []byte(`{"model":"claude-haiku-4-5","usage":{"input_tokens":1000,"output_tokens":0,"cost":99}}`))
-	if got := st.GetSpending("c3"); got != 80 {
-		t.Errorf("anthropic spending = %d, want 80 from the price table", got)
+	if got := st.GetSpending("c3"); got != 100 {
+		t.Errorf("anthropic spending = %d, want 100 from the price table", got)
 	}
 }
 

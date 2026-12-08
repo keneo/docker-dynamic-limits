@@ -39,9 +39,13 @@ type Server struct {
 	mux        *http.ServeMux
 	configPath string
 
-	ipMu  sync.RWMutex
-	ipMap map[string]string // IP → containerID
-	done  chan struct{}
+	ipMu sync.RWMutex
+	// refreshMu serialises refreshIPs so an older scan never overwrites a
+	// newer one; lastRefresh throttles refreshes on unknown IPs.
+	refreshMu   sync.Mutex
+	lastRefresh time.Time
+	ipMap       map[string]string // IP → containerID
+	done        chan struct{}
 
 	webhookMu            sync.RWMutex
 	errorWebhooks        []string
@@ -87,6 +91,9 @@ func NewServer(st store.DataStore, dc docker.DockerClient, em enforcement.Enforc
 	s.registerRoutes()
 	s.refreshIPs()
 	go s.ipRefreshLoop()
+	if w, ok := dc.(docker.ContainerExitWatcher); ok {
+		go s.watchContainerExits(w)
+	}
 
 	// Wire up upstream error callback for webhooks + events
 	if st, ok := px.(*proxy.SpendingTracker); ok {
@@ -427,6 +434,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Map the container's IP now: Docker may have given it the IP of a
+	// container removed moments ago, which must not be billed for it.
+	s.refreshIPs()
+
 	writeJSON(w, map[string]interface{}{
 		"id":                 c.ID,
 		"docker_id":          c.DockerID,
@@ -495,6 +506,7 @@ func (s *Server) handleContainerInfo(w http.ResponseWriter, r *http.Request, con
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
+		s.refreshIPs()
 		if s.bus != nil {
 			s.bus.PublishData(events.ContainerRemove, containerID, events.ContainerRemoveData{})
 		}
@@ -797,7 +809,25 @@ func (s *Server) ipRefreshLoop() {
 	}
 }
 
+// watchContainerExits refreshes the IP map as soon as a container stops, is
+// removed or leaves a network, so its IP, which Docker may hand to a new
+// container, no longer identifies it.
+func (s *Server) watchContainerExits(w docker.ContainerExitWatcher) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-s.done
+		cancel()
+	}()
+	w.WatchContainerExits(ctx, func(string) { s.refreshIPs() })
+}
+
+// refreshIPs rebuilds the IP → container map from Docker. It runs every 5
+// seconds, when a container exits, on register and removal, and (throttled)
+// when a request comes from an unknown IP.
 func (s *Server) refreshIPs() {
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	s.lastRefresh = time.Now()
 	containers, err := s.store.ListContainers()
 	if err != nil {
 		log.Printf("[api] refreshIPs: list containers: %v", err)
@@ -817,10 +847,28 @@ func (s *Server) refreshIPs() {
 	s.ipMu.Unlock()
 }
 
-func (s *Server) resolveContainerByIP(ip string) string {
+func (s *Server) lookupIP(ip string) string {
 	s.ipMu.RLock()
 	defer s.ipMu.RUnlock()
 	return s.ipMap[ip]
+}
+
+// resolveContainerByIP returns the container with the given IP. An unknown
+// IP triggers a fresh scan (at most once a second), so a container that has
+// just started or been registered is found without waiting for the next
+// periodic refresh.
+func (s *Server) resolveContainerByIP(ip string) string {
+	if id := s.lookupIP(ip); id != "" {
+		return id
+	}
+	s.refreshMu.Lock()
+	recent := time.Since(s.lastRefresh) < time.Second
+	s.refreshMu.Unlock()
+	if recent {
+		return ""
+	}
+	s.refreshIPs()
+	return s.lookupIP(ip)
 }
 
 // ResolveContainerByIP is the public version for use by the shared proxy.

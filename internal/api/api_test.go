@@ -2289,3 +2289,59 @@ func TestOpenRouterConfig(t *testing.T) {
 		t.Error("setting a key must not re-enable an explicitly disabled provider")
 	}
 }
+
+// A container removed with docker rm (not unregistered) must not be billed for
+// a new container that Docker gives the same IP.
+func TestIPReuseAfterContainerRemoval(t *testing.T) {
+	ms := testutil.NewMockStore()
+	md := testutil.NewMockDocker()
+	srv := NewServer(ms, md, testutil.NewMockEnforcement(), testutil.NewMockProxy(), events.NewBus(), nil)
+	defer srv.Stop()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	register := func(dockerID string) string {
+		t.Helper()
+		resp, err := http.Post(ts.URL+"/register", "application/json", strings.NewReader(`{"container_id":"`+dockerID+`"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]interface{}
+		json.NewDecoder(resp.Body).Decode(&out)
+		return out["id"].(string)
+	}
+
+	md.AddContainer("old000000000000000", "old", true)
+	md.SetContainerIP("old000000000000000", "10.0.0.5")
+	oldID := register("old000000000000000")
+	if got := srv.ResolveContainerByIP("10.0.0.5"); got != oldID {
+		t.Fatalf("resolve = %q, want old %q", got, oldID)
+	}
+
+	// docker rm -f: the old container loses its IP; a new one gets it and
+	// registers. Its very first request must be its own.
+	md.SetContainerIP("old000000000000000", "")
+	md.AddContainer("new000000000000000", "new", true)
+	md.SetContainerIP("new000000000000000", "10.0.0.5")
+	newID := register("new000000000000000")
+	if got := srv.ResolveContainerByIP("10.0.0.5"); got != newID {
+		t.Errorf("after IP reuse, resolve = %q, want new %q (old %q)", got, newID, oldID)
+	}
+
+	// An IP that appears after the last scan is found by a fresh scan
+	// instead of waiting for the periodic refresh.
+	md.AddContainer("late00000000000000", "late", true)
+	lateID := register("late00000000000000") // no IP yet
+	md.SetContainerIP("late00000000000000", "10.0.0.6")
+	srv.refreshMu.Lock()
+	srv.lastRefresh = time.Time{}
+	srv.refreshMu.Unlock()
+	if got := srv.ResolveContainerByIP("10.0.0.6"); got != lateID {
+		t.Errorf("unknown IP not rescanned: resolve = %q, want %q", got, lateID)
+	}
+	// Unknown IPs rescan at most once a second.
+	if got := srv.ResolveContainerByIP("10.9.9.9"); got != "" {
+		t.Errorf("resolve unknown = %q", got)
+	}
+}

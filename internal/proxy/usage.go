@@ -16,31 +16,68 @@ const OpenRouterHost = "openrouter.ai"
 // openRouterFallbackPricing is charged when an OpenRouter response carries
 // tokens but no usage.cost: deliberately high ($15 / $75 per million input /
 // output tokens), so a missing cost never makes a request cheap.
-var openRouterFallbackPricing = ModelPricing{InputPerToken: 1500, OutputPerToken: 7500}
+var openRouterFallbackPricing = ModelPricing{Input: 15, Output: 75}
 
 // usageInfo is what a provider response says about a request's usage.
 type usageInfo struct {
 	Model        string
-	InputTokens  int64
+	InputTokens  int64 // Anthropic: uncached input only; OpenAI: all prompt tokens
 	OutputTokens int64
+	// Anthropic prompt cache: tokens written (5-minute and 1-hour TTL) and read.
+	CacheWriteTokens int64
+	CacheWrite1h     int64 // part of CacheWriteTokens written with the 1-hour TTL
+	CacheReadTokens  int64
+	WebSearches      int64
+	Speed            string // "fast" for fast mode
+	InferenceGeo     string // "us" for US-only inference
 	// CostUSD is the provider-reported cost (OpenRouter usage.cost), nil when absent or null.
 	CostUSD *float64
 }
 
-// usageFields covers Anthropic (input/output_tokens), OpenAI
-// (prompt/completion_tokens) and OpenRouter (cost) usage objects.
+// tokens returns the billable usage for the price table.
+func (u usageInfo) tokens() tokenUsage {
+	w1h := u.CacheWrite1h
+	if w1h > u.CacheWriteTokens {
+		w1h = u.CacheWriteTokens
+	}
+	return tokenUsage{
+		Input:        u.InputTokens,
+		Output:       u.OutputTokens,
+		CacheWrite5m: u.CacheWriteTokens - w1h,
+		CacheWrite1h: w1h,
+		CacheRead:    u.CacheReadTokens,
+		WebSearches:  u.WebSearches,
+		Fast:         u.Speed == "fast",
+		USGeo:        u.InferenceGeo == "us",
+	}
+}
+
+// usageFields covers Anthropic (input/output/cache tokens, server tools,
+// speed, inference_geo), OpenAI (prompt/completion_tokens) and OpenRouter
+// (cost) usage objects.
 type usageFields struct {
-	PromptTokens     int64    `json:"prompt_tokens"`
-	CompletionTokens int64    `json:"completion_tokens"`
-	InputTokens      int64    `json:"input_tokens"`
-	OutputTokens     int64    `json:"output_tokens"`
-	Cost             *float64 `json:"cost"`
+	PromptTokens             int64 `json:"prompt_tokens"`
+	CompletionTokens         int64 `json:"completion_tokens"`
+	InputTokens              int64 `json:"input_tokens"`
+	OutputTokens             int64 `json:"output_tokens"`
+	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+	CacheCreation            *struct {
+		Ephemeral5m int64 `json:"ephemeral_5m_input_tokens"`
+		Ephemeral1h int64 `json:"ephemeral_1h_input_tokens"`
+	} `json:"cache_creation"`
+	ServerToolUse *struct {
+		WebSearchRequests int64 `json:"web_search_requests"`
+	} `json:"server_tool_use"`
+	Speed        string   `json:"speed"`
+	InferenceGeo string   `json:"inference_geo"`
+	Cost         *float64 `json:"cost"`
 }
 
 // usageEnvelope is a JSON response body or one streamed event. Anthropic
 // streams carry the model and input tokens in message_start (message.usage)
-// and cumulative output tokens in message_delta (usage); OpenAI-style streams
-// carry usage in the last chunk.
+// and cumulative counts in message_delta (usage); OpenAI-style streams carry
+// usage in the last chunk.
 type usageEnvelope struct {
 	Model   string       `json:"model"`
 	Usage   *usageFields `json:"usage"`
@@ -50,15 +87,37 @@ type usageEnvelope struct {
 	} `json:"message"`
 }
 
+func maxInto(dst *int64, v int64) {
+	if v > *dst {
+		*dst = v
+	}
+}
+
+// merge folds one usage object in. Streamed counts are cumulative, so each
+// field keeps its highest value.
 func (u *usageInfo) merge(f *usageFields) {
 	if f == nil {
 		return
 	}
-	if in := f.InputTokens + f.PromptTokens; in > u.InputTokens {
-		u.InputTokens = in
+	maxInto(&u.InputTokens, f.InputTokens+f.PromptTokens)
+	maxInto(&u.OutputTokens, f.OutputTokens+f.CompletionTokens)
+	write := f.CacheCreationInputTokens
+	if f.CacheCreation != nil {
+		if s := f.CacheCreation.Ephemeral5m + f.CacheCreation.Ephemeral1h; s > write {
+			write = s
+		}
+		maxInto(&u.CacheWrite1h, f.CacheCreation.Ephemeral1h)
 	}
-	if out := f.OutputTokens + f.CompletionTokens; out > u.OutputTokens {
-		u.OutputTokens = out
+	maxInto(&u.CacheWriteTokens, write)
+	maxInto(&u.CacheReadTokens, f.CacheReadInputTokens)
+	if f.ServerToolUse != nil {
+		maxInto(&u.WebSearches, f.ServerToolUse.WebSearchRequests)
+	}
+	if f.Speed != "" {
+		u.Speed = f.Speed
+	}
+	if f.InferenceGeo != "" {
+		u.InferenceGeo = f.InferenceGeo
 	}
 	if f.Cost != nil {
 		c := *f.Cost

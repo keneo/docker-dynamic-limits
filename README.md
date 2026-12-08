@@ -25,7 +25,7 @@ Dynamic resource limit management for Docker containers. Set, monitor, and enfor
 - **Host limits** — shared budgets across all containers (sum of usage vs host limit)
 - **Segments** — group containers with shared segment-level limits and config (see [SEGMENTS.md](SEGMENTS.md))
 - **Automatic enforcement** — daemon polls every second and applies/releases enforcement actions at container, segment, and host levels
-- **Spending tracking** — transparent HTTP proxy intercepts OpenAI and Anthropic API calls, extracts token usage from responses, and calculates costs using built-in model pricing
+- **Spending tracking** — transparent HTTP proxy intercepts OpenAI, Anthropic and OpenRouter API calls and charges each request what the provider bills: OpenRouter's reported cost, or Anthropic list prices applied to every usage category (input, output, cache writes and reads, fast mode, US-only inference, web searches)
 - **Container cloning** — clone a running container with all its limits copied over
 - **In-container self-query** — containers can check their own limits and usage via REST API or `ddl-guest` binary
 - **Web dashboard** — real-time browser UI for monitoring and managing containers and segments
@@ -349,7 +349,7 @@ Errors are also visible as `proxy_upstream_error` events via `ddl events` and in
 
 ## In-container self-query
 
-Containers are automatically identified by their source IP address (refreshed every 5 seconds). No tokens or headers needed.
+Containers are automatically identified by their source IP address. No tokens or headers needed. The IP map is rebuilt every 5 seconds, on register and removal, as soon as Docker reports a container stopped, removed or disconnected from a network, and (at most once a second) when a request comes from an unknown IP. So a container removed with `docker rm` without `ddl remove` is never billed for a new container that gets its IP.
 
 ### Using ddl-guest (recommended)
 
@@ -454,11 +454,24 @@ This means containers never see the real API key and cannot bypass the spending 
 
 | Provider | Host | Auth header | Models with built-in pricing |
 |---|---|---|---|
-| Anthropic | `api.anthropic.com` | `x-api-key` | claude-3-opus, claude-3-sonnet, claude-3-haiku, claude-haiku-4-5 |
+| Anthropic | `api.anthropic.com` | `x-api-key` | current and recent Fable, Mythos, Opus, Sonnet and Haiku models (see below) |
 | OpenAI | `api.openai.com` | `Authorization: Bearer` | gpt-4, gpt-4-turbo, gpt-4o, gpt-4o-mini, gpt-3.5-turbo |
 | OpenRouter | `openrouter.ai` | `Authorization: Bearer` | none needed: billed by the cost OpenRouter reports |
 
-Unknown models are charged at a conservative default rate. Custom pricing can be loaded via `LoadPrices()`.
+**Anthropic** requests are charged at Anthropic's list prices (USD per million tokens, [pricing page](https://platform.claude.com/docs/en/about-claude/pricing)) from the response's `usage` block, streamed or not:
+
+| Usage | Charged |
+|---|---|
+| `input_tokens`, `output_tokens` | model's input / output price |
+| `cache_creation_input_tokens` (split by `cache_creation.ephemeral_5m_input_tokens` / `ephemeral_1h_input_tokens`; no split = 5-minute) | 5-minute / 1-hour cache write price (default 1.25× / 2× input) |
+| `cache_read_input_tokens` | cache read price (default 0.1× input; 0.05× Opus 5.5 / Sonnet 5.5, 0.025× Fable 5.1 / 5.2) |
+| `speed: "fast"` | fast-mode prices (Opus 5.5 $8 / $40, Opus 5 $10 / $50, Fable / Mythos 5.2 $16 / $80); cache prices scale the same way |
+| `inference_geo: "us"` | 1.1× on all tokens |
+| `server_tool_use.web_search_requests` | $10 per 1,000 searches |
+
+Built-in models: Fable / Mythos 5.2, 5.1, 5; Opus 5.5, 5, 4.8, 4.7, 4.6, 4.5, 4.1, 4; Sonnet 5.5, 5, 4.6, 4.5, 4; Haiku 5.5, 4.5; Claude 3 Opus / Sonnet / Haiku. Claude Haiku 5.5 costs $0.10 / $0.50 when the prompt (input + cache write + cache read tokens) is at most 100,000 tokens, and $0.50 / $2.50 (cache $0.625 / $1 / $0.05) for the whole request above that. Model ids with a snapshot date (`claude-haiku-4-5-20251001`) use the base model's price; an unknown model (including a newer version of a known one) is charged a conservative $10 / $30 per million tokens. Not charged: code execution container time (billed by Anthropic per hour beyond a free allowance) and Batch API discounts (batches do not go through the proxy). OpenAI requests use input / output prices only (cached input is not discounted). Custom prices can be loaded via `LoadPrices()` (JSON: model → `{"input", "output", "cache_write_5m", "cache_write_1h", "cache_read", "fast_input", "fast_output", "long_prompt_threshold", "long_prompt"}`).
+
+Each charge is logged with its token breakdown and the price used, and proxy activity shows `cache_write_tokens` / `cache_read_tokens`.
 
 **OpenRouter** is billed from the `usage.cost` field of each response (USD credits; `cost × 100000` milli-cents), so any OpenRouter model id works (e.g. `anthropic/claude-haiku-4.5`, `qwen/qwen3-32b`). Containers send plain HTTP to `http://openrouter.ai/api/v1/messages` (Anthropic Messages format) or `http://openrouter.ai/api/v1/chat/completions` (OpenAI format) through the proxy. When streaming, the cost is read from the stream (`message_delta` / the final usage chunk). If a response carries tokens but no cost (`null` or missing), it is charged a conservative estimate of $15 / $75 per million input / output tokens. A streamed request the client abandons before the final usage event is charged the estimate for the tokens seen so far.
 
@@ -510,7 +523,7 @@ The container sends plain HTTP with no API key. The proxy handles HTTPS and auth
 - The name `ddl-daemon` resolves only on a user-defined Docker network. Connect the daemon to the containers' network, e.g. with a restart hook: `ddl hooks add "docker network connect my-net ddl-daemon"`.
 - On the default bridge network, use the daemon container's IP instead: `docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' ddl-daemon`.
 
-If the proxy cannot match the source IP to a registered container, it replies HTTP 407 (Proxy Authentication Required). The IP map is refreshed every 5 seconds, so a container registered moments ago may briefly get 407.
+If the proxy cannot match the source IP to a registered container, it replies HTTP 407 (Proxy Authentication Required). A request from an unknown IP triggers a fresh scan of the registered containers first, so a container registered moments ago is found at once.
 
 **Fallback.** If no shared proxy address is configured, `SpendingTracker` falls back to the old behavior: a separate listener on a random port per container, returned as `proxy_addr`. `ddld` always configures the shared proxy, so this applies only when the proxy package is used without it.
 

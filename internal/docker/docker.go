@@ -9,6 +9,7 @@ import (
 
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/client"
 )
 
@@ -236,4 +237,51 @@ func (c *Client) ContainerIP(ctx context.Context, id string) (string, error) {
 func (c *Client) StopContainer(ctx context.Context, id string) error {
 	timeout := 10 * time.Second
 	return c.cli.ContainerStop(ctx, id, &timeout)
+}
+
+// ContainerExitWatcher is implemented by Docker clients that can report
+// containers losing their network address (stopped, removed or disconnected
+// from a network), so that IP-based identification can forget them at once.
+type ContainerExitWatcher interface {
+	// WatchContainerExits calls fn with the container ID for every such
+	// event until ctx is cancelled, reconnecting to the event stream after
+	// errors.
+	WatchContainerExits(ctx context.Context, fn func(containerID string))
+}
+
+// WatchContainerExits implements ContainerExitWatcher using the Docker event
+// stream: container die/destroy and network disconnect.
+func (c *Client) WatchContainerExits(ctx context.Context, fn func(containerID string)) {
+	f := filters.NewArgs(
+		filters.Arg("type", "container"),
+		filters.Arg("event", "die"),
+		filters.Arg("event", "destroy"),
+		filters.Arg("type", "network"),
+		filters.Arg("event", "disconnect"),
+	)
+	for ctx.Err() == nil {
+		msgs, errs := c.cli.Events(ctx, types.EventsOptions{Filters: f})
+	loop:
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case m := <-msgs:
+				id := m.Actor.ID
+				if m.Type == "network" {
+					id = m.Actor.Attributes["container"]
+				}
+				if id != "" {
+					fn(id)
+				}
+			case <-errs:
+				break loop
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+	}
 }

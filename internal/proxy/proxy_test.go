@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -45,35 +46,35 @@ func TestCalculateSpendingMicroCents(t *testing.T) {
 			name:           "zero tokens",
 			input:          0,
 			output:         0,
-			pricing:        ModelPricing{InputPerToken: 1000, OutputPerToken: 3000},
+			pricing:        ModelPricing{Input: 10, Output: 30},
 			wantMicroCents: 0,
 		},
 		{
 			name:           "gpt-4 pricing exact",
 			input:          1000,
 			output:         1000,
-			pricing:        ModelPricing{InputPerToken: 3000, OutputPerToken: 6000},
+			pricing:        ModelPricing{Input: 30, Output: 60},
 			wantMicroCents: 1000*3000 + 1000*6000,
 		},
 		{
 			name:           "sub-cent cost preserved",
 			input:          1,
 			output:         0,
-			pricing:        ModelPricing{InputPerToken: 100, OutputPerToken: 100},
+			pricing:        ModelPricing{Input: 1, Output: 1},
 			wantMicroCents: 100,
 		},
 		{
 			name:           "large token count",
 			input:          100000,
 			output:         50000,
-			pricing:        ModelPricing{InputPerToken: 1000, OutputPerToken: 3000},
+			pricing:        ModelPricing{Input: 10, Output: 30},
 			wantMicroCents: 100000*1000 + 50000*3000,
 		},
 		{
 			name:           "output only",
 			input:          0,
 			output:         10000,
-			pricing:        ModelPricing{InputPerToken: 1000, OutputPerToken: 3000},
+			pricing:        ModelPricing{Input: 10, Output: 30},
 			wantMicroCents: 10000 * 3000,
 		},
 	}
@@ -190,6 +191,9 @@ func TestNormalizeModelName(t *testing.T) {
 		{"claude-3-opus-20240229", "claude-3-opus"},
 		{"claude-3-sonnet-20240229", "claude-3-sonnet"},
 		{"claude-3-haiku-20240307", "claude-3-haiku"},
+		{"claude-haiku-4-5-20251001", "claude-haiku-4-5"},
+		{"claude-haiku-5-5", "claude-haiku-5-5"},
+		{"claude-haiku-5-5-20261101", "claude-haiku-5-5"},
 		{"unknown-model", "unknown-model"},
 		{"GPT-4O", "gpt-4o"},
 	}
@@ -398,5 +402,31 @@ func TestInferenceDispatchSameHostDifferentPorts(t *testing.T) {
 	}
 	if code := send("host.docker.internal:11434"); code != http.StatusTeapot {
 		t.Errorf("Ollama with LM Studio disabled: code %d, want served", code)
+	}
+}
+
+func TestHaikuPricing(t *testing.T) {
+	st := NewSpendingTracker(nil)
+	cases := []struct {
+		model   string
+		in, out int64
+		want    int64 // micro-cents
+	}{
+		// Haiku 4.5: $1 / $5 per Mtok.
+		{"claude-haiku-4-5-20251001", 1000, 1000, 1000*100 + 1000*500},
+		// Haiku 5.5: $0.10 / $0.50 per Mtok up to 100K prompt tokens...
+		{"claude-haiku-5-5", 1000, 1000, 1000*10 + 1000*50},
+		{"claude-haiku-5-5", 100_000, 1000, 100_000*10 + 1000*50},
+		// ...and $0.50 / $2.50 for the whole request beyond.
+		{"claude-haiku-5-5", 100_001, 1000, 100_001*50 + 1000*250},
+	}
+	for i, tc := range cases {
+		id := fmt.Sprintf("c%d", i)
+		body := fmt.Sprintf(`{"model":%q,"usage":{"input_tokens":%d,"output_tokens":%d}}`, tc.model, tc.in, tc.out)
+		st.trackSpending(id, "api.anthropic.com", []byte(body))
+		// GetSpending reports milli-cents.
+		if got := st.GetSpending(id); got != tc.want/1000 {
+			t.Errorf("%s %d/%d tokens: spending = %d milli-cents, want %d", tc.model, tc.in, tc.out, got, tc.want/1000)
+		}
 	}
 }
